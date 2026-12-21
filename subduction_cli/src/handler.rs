@@ -129,7 +129,9 @@ impl CliHandlerOpenPolicy {
         conn: &Authenticated<CliConn, Sendable>,
         eph_msg: subduction_ephemeral::message::EphemeralMessage,
     ) {
-        if let Err(e) = Handler::<Sendable, CliConn>::handle(&self.ephemeral, conn, eph_msg).await {
+        if matches!(conn.inner().inner(), UnifiedTransport::HttpLongPoll(_)) {
+            self.ephemeral.handle_ordered(conn, eph_msg).await;
+        } else if let Err(e) = self.ephemeral.handle(conn, eph_msg).await {
             tracing::error!(error = %e, "ephemeral handler error (non-fatal)");
         }
     }
@@ -216,6 +218,10 @@ impl Handler<Sendable, CliConn> for CliHandler {
     type Message = CliWireMessage;
     type HandlerError = CliListenError;
 
+    fn ordered(conn: &Authenticated<CliConn, Sendable>, msg: &CliWireMessage) -> bool {
+        CliHandlerOpenPolicy::ordered(conn, msg)
+    }
+
     fn handle<'a>(
         &'a self,
         conn: &'a Authenticated<CliConn, Sendable>,
@@ -265,6 +271,11 @@ impl Handler<Sendable, CliConn> for CliHandler {
 impl Handler<Sendable, CliConn> for CliHandlerOpenPolicy {
     type Message = CliWireMessage;
     type HandlerError = CliListenError;
+
+    fn ordered(conn: &Authenticated<CliConn, Sendable>, msg: &CliWireMessage) -> bool {
+        matches!(msg, CliWireMessage::Ephemeral(_))
+            && matches!(conn.inner().inner(), UnifiedTransport::HttpLongPoll(_))
+    }
 
     fn handle<'a>(
         &'a self,

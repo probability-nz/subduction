@@ -397,7 +397,7 @@ where
             async_channel::bounded(CONNECTION_CLOSED_CHANNEL_CAPACITY);
         let stored_spawner = spawner.clone();
         let unread_links = closed_sender.clone();
-        let manager =
+        let mut manager =
             ConnectionManager::<Async, Authenticated<Conn, Async>, Hdl::Message, E::Spawner>::new(
                 spawner,
                 manager_receiver,
@@ -406,6 +406,9 @@ where
                 |msg: &Hdl::Message| msg.try_as_batch_sync_response().is_some(),
                 closed_sender,
             );
+
+        manager.dispatch_turn =
+            |conn, msg| Hdl::ordered(conn, msg).then_some(&mut conn.dispatch_turn);
 
         let (abort_manager_handle, abort_manager_reg) = AbortHandle::new_pair();
         let (abort_listener_handle, abort_listener_reg) = AbortHandle::new_pair();

@@ -112,6 +112,15 @@ pub trait Handler<Async: FutureForm, Conn: Clone> {
     /// Error type returned by the handler.
     type HandlerError: core::error::Error;
 
+    /// Serialize matching messages on each connection. Handlers opting in
+    /// must never wait for another incoming message on the same link.
+    fn ordered(_conn: &Authenticated<Conn, Async>, _msg: &Self::Message) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Handle a single message from an authenticated peer.
     ///
     /// The `conn` parameter is the authenticated connection the message

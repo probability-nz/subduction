@@ -35,6 +35,9 @@ pub struct Authenticated<Conn: Clone, Async: FutureForm> {
     inner: Conn,
     peer_id: PeerId,
     direction: Direction,
+    // Only the inbound handler owns its turn. Clones retained by subscribers
+    // must never keep the next dispatch waiting.
+    pub(crate) dispatch_turn: Option<async_lock::SemaphoreGuardArc>,
     _marker: PhantomData<fn() -> Async>,
 }
 
@@ -57,6 +60,7 @@ impl<Conn: Clone, Async: FutureForm> Clone for Authenticated<Conn, Async> {
             inner: self.inner.clone(),
             peer_id: self.peer_id,
             direction: self.direction,
+            dispatch_turn: None,
             _marker: PhantomData,
         }
     }
@@ -76,6 +80,7 @@ impl<Conn: Clone + core::fmt::Debug, Async: FutureForm> core::fmt::Debug
             .field("peer_id", &self.peer_id)
             .field("direction", &self.direction)
             .field("inner", &self.inner)
+            .field("dispatch_turn", &self.dispatch_turn.is_some())
             .finish()
     }
 }
@@ -94,6 +99,7 @@ impl<Conn: Clone, Async: FutureForm> Authenticated<Conn, Async> {
             inner,
             peer_id,
             direction,
+            dispatch_turn: None,
             _marker: PhantomData,
         }
     }
@@ -119,6 +125,7 @@ impl<Conn: Clone, Async: FutureForm> Authenticated<Conn, Async> {
             inner: f(self.inner),
             peer_id: self.peer_id,
             direction: self.direction,
+            dispatch_turn: self.dispatch_turn,
             _marker: PhantomData,
         }
     }
@@ -134,6 +141,7 @@ impl<Conn: Clone, Async: FutureForm> Authenticated<Conn, Async> {
             inner,
             peer_id,
             direction,
+            dispatch_turn: None,
             _marker: PhantomData,
         }
     }

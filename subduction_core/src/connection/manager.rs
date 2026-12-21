@@ -74,6 +74,9 @@ pub struct Command<Conn> {
     pub reader: AbortRegistration,
 }
 
+/// For ordered messages, locate the turn on the connection going to the handler.
+type DispatchTurn<C, M> = for<'a> fn(&'a mut C, &M) -> Option<&'a mut Option<SemaphoreGuardArc>>;
+
 /// An inbound message admitted past the per-peer dispatch gate, waiting in
 /// the shared message queue for the listener to spawn its handler.
 ///
@@ -139,6 +142,8 @@ pub struct ConnectionManager<
     /// hundred concurrent in-flight requests.
     responses: async_channel::Sender<(LinkId, PeerId, WireMsg)>,
 
+    pub(crate) dispatch_turn: DispatchTurn<Conn, WireMsg>,
+
     /// Predicate to identify response messages that should use the fast path.
     is_response: fn(&WireMsg) -> bool,
 
@@ -170,6 +175,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode, Spawner: Spawn<Async>>
             messages,
             responses,
             is_response,
+            dispatch_turn: |_, _| None,
             closed,
             _marker: core::marker::PhantomData,
         }
@@ -252,6 +258,7 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                 let messages = manager.messages.clone();
                 let responses = manager.responses.clone();
                 let is_response = manager.is_response;
+                let dispatch_turn = manager.dispatch_turn;
                 let closed = manager.closed.clone();
 
                 let dispatch_slots = slots_for(peer_id, &mut dispatch_registry);
@@ -260,12 +267,12 @@ impl<Async: FutureForm, Conn, WireMsg: Encode + Decode> RunManager<Conn, WireMsg
                     let result = Abortable::new(
                         connection_loop(
                             conn,
-                            peer_id,
-                            conn_id,
+                            (peer_id, conn_id),
                             messages,
                             responses,
                             is_response,
                             dispatch_slots,
+                            dispatch_turn,
                         ),
                         reader,
                     )
@@ -324,13 +331,14 @@ async fn connection_loop<
     WireMsg: Encode + Decode,
 >(
     conn: Conn,
-    peer_id: PeerId,
-    id: LinkId,
+    (peer_id, id): (PeerId, LinkId),
     messages: async_channel::Sender<QueuedDispatch<Conn, WireMsg>>,
     responses: async_channel::Sender<(LinkId, PeerId, WireMsg)>,
     is_response: fn(&WireMsg) -> bool,
     dispatch_slots: Arc<Semaphore>,
+    dispatch_turn: DispatchTurn<Conn, WireMsg>,
 ) {
+    let mut serial = None;
     loop {
         match conn.recv().await {
             Ok(msg) => {
@@ -343,6 +351,12 @@ async fn connection_loop<
                         break;
                     }
                 } else {
+                    // Waiting for our turn must not consume the shared peer budget.
+                    let mut queued_conn = conn.clone();
+                    if let Some(turn) = dispatch_turn(&mut queued_conn, &msg) {
+                        let slot = serial.get_or_insert_with(|| Arc::new(Semaphore::new(1)));
+                        *turn = Some(slot.acquire_arc().await);
+                    }
                     // Acquire this peer's dispatch slot before forwarding. At
                     // the cap this awaits, pausing `conn.recv()` for this peer
                     // only; the permit rides the queue and releases when the
@@ -362,7 +376,7 @@ async fn connection_loop<
                     let permit = dispatch_slots.acquire_arc().await;
                     let queued = QueuedDispatch {
                         id,
-                        conn: conn.clone(),
+                        conn: queued_conn,
                         msg,
                         permit,
                         #[cfg(feature = "metrics")]
@@ -430,5 +444,53 @@ impl<Async: FutureForm> core::fmt::Debug for ManagerFuture<Async> {
         f.debug_struct("ManagerFuture")
             .field("is_aborted", &self.is_aborted())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::{
+        message::{RemoveSubscriptions, SyncMessage},
+        test_utils::ChannelMockConnection,
+    };
+
+    #[tokio::test]
+    async fn ordered_dispatch_holds_both_slots() -> testresult::TestResult {
+        let peer = PeerId::new([0; 32]);
+        let (conn, handle) = ChannelMockConnection::new_with_handle(peer);
+        let (tx, rx) = async_channel::unbounded();
+        let slots = Arc::new(Semaphore::new(2));
+        let reader = connection_loop::<Sendable, _, _>(
+            conn.authenticated::<Sendable>(),
+            (peer, LinkId::new(1)),
+            tx,
+            async_channel::unbounded().0,
+            |_| false,
+            slots.clone(),
+            |conn, _| Some(&mut conn.dispatch_turn),
+        );
+        futures::pin_mut!(reader);
+        for _ in 0..2 {
+            handle
+                .inbound_tx
+                .try_send(SyncMessage::RemoveSubscriptions(RemoveSubscriptions {
+                    ids: Vec::new(),
+                }))?;
+        }
+        assert!(futures::poll!(&mut reader).is_pending());
+        let first = rx.try_recv()?;
+        assert!(rx.is_empty());
+        let spare = slots
+            .try_acquire_arc()
+            .ok_or("waiting reader took a peer slot")?;
+        assert!(slots.try_acquire_arc().is_none());
+        let retained = first.conn.clone();
+        drop(first);
+        assert!(futures::poll!(&mut reader).is_pending());
+        let second = rx.try_recv()?;
+        assert!(slots.try_acquire_arc().is_none());
+        drop((spare, second, retained));
+        Ok(())
     }
 }

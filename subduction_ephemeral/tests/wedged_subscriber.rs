@@ -384,3 +384,77 @@ async fn disconnect_resets_inflight_accounting() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn ordered_slow_reader_catches_up_without_blocking_others() -> TestResult {
+    let connections = Connections::default();
+    let (handler, _events) = make_handler(connections.view());
+    let topic = Topic::new([7; 32]);
+    let relay = register(&connections, WedgeableConn::healthy(peer(1)).0).await;
+    let (fast, fast_rx) = WedgeableConn::healthy(peer(2));
+    let (tx, slow_rx) = async_channel::bounded(1);
+    let slow = WedgeableConn {
+        peer_id: peer(3),
+        mode: Mode::Healthy(tx),
+    };
+    for conn in [fast, slow] {
+        let target = register(&connections, conn).await;
+        handler
+            .handle_ordered(
+                &target,
+                EphemeralMessage::Subscribe {
+                    topics: NonEmpty::new(topic),
+                },
+            )
+            .await;
+    }
+    let signer = MemorySigner::generate();
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        let msg = make_signed_ephemeral(&signer, topic, vec![i]).await;
+        expected.push(msg.clone());
+        tokio::time::timeout(Duration::from_secs(2), handler.handle_ordered(&relay, msg)).await?;
+    }
+    for rx in [fast_rx, slow_rx] {
+        for msg in &expected {
+            assert_eq!(
+                &tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??,
+                msg
+            );
+        }
+        assert!(rx.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_aborts_blocked_ordered_delivery() -> TestResult {
+    let connections = Connections::default();
+    let (handler, _events) = make_handler(connections.view());
+    let topic = Topic::new([8; 32]);
+    let relay = register(&connections, WedgeableConn::healthy(peer(1)).0).await;
+    let (blocked, attempts) = WedgeableConn::wedged(peer(2));
+    let target = register(&connections, blocked).await;
+    handler
+        .handle_ordered(
+            &target,
+            EphemeralMessage::Subscribe {
+                topics: NonEmpty::new(topic),
+            },
+        )
+        .await;
+    let signer = MemorySigner::generate();
+    for i in 0..2 {
+        let msg = make_signed_ephemeral(&signer, topic, vec![i]).await;
+        handler.handle_ordered(&relay, msg).await;
+    }
+    settle().await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    drop(target);
+    connections.remove_peer_for_test(peer(2)).await;
+    handler.on_peer_disconnect(peer(2)).await;
+    settle().await;
+    // Both the parked send and the queued connection must be gone.
+    assert_eq!(Arc::strong_count(&attempts), 1);
+    Ok(())
+}

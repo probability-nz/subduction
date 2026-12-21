@@ -106,7 +106,7 @@ pub struct EphemeralHandler<
     /// harmlessly. Increment/decrement pairing is enforced by
     /// [`InflightGuard`] (RAII), so counters cannot leak even if a fan-out
     /// future is cancelled, aborted, or never polled.
-    inflight_sends: Arc<Mutex<Map<PeerId, Arc<AtomicUsize>>>>,
+    inflight_sends: Arc<Mutex<Map<PeerId, Subscriber<Conn, Async>>>>,
 }
 
 impl<
@@ -507,7 +507,7 @@ impl<
             .into_iter()
             .filter_map(|conn| {
                 let peer = conn.peer_id();
-                let counter = peers.entry(peer).or_default();
+                let (counter, _) = peers.entry(peer).or_default();
                 InflightGuard::admit(peer, counter).map(|guard| (conn, guard))
             })
             .collect()
@@ -752,6 +752,74 @@ impl<
                 if peers.is_empty() {
                     subs.remove(topic);
                 }
+            }
+        }
+    }
+}
+
+type Delivery<C, A> = (Authenticated<C, A>, Arc<EphemeralMessage>, InflightGuard);
+
+type Subscriber<C, A> = (Arc<AtomicUsize>, Option<OrderedQueue<Delivery<C, A>>>);
+
+struct OrderedQueue<T> {
+    tx: Sender<T>,
+    task: futures::future::AbortHandle,
+}
+
+impl<T> Drop for OrderedQueue<T> {
+    fn drop(&mut self) {
+        // Closing the channel alone cannot wake a send blocked on the old link.
+        self.task.abort();
+    }
+}
+
+impl<C, E, Clk, Sp> EphemeralHandler<Sendable, C, E, Clk, Sp>
+where
+    C: Connection<Sendable, EphemeralMessage> + Send + Sync + 'static,
+    E: EphemeralPolicy<Sendable>,
+    Clk: Clock,
+    Sp: Spawn<Sendable>,
+{
+    /// Call sequentially for each publisher. One bounded FIFO per subscriber
+    /// preserves order without holding a publisher behind a slow subscriber.
+    pub async fn handle_ordered(
+        &self,
+        conn: &Authenticated<C, Sendable>,
+        message: EphemeralMessage,
+    ) {
+        let Some((msg, subscribers)) = self.dispatch(conn, message).await else {
+            return;
+        };
+        let message = Arc::new(msg);
+        // Resolve routes under the queue lock so disconnect cleanup cannot
+        // run between taking a route snapshot and creating its worker.
+        let mut peers = self.inflight_sends.lock().await;
+        for target in self.connections.routes(&subscribers).await {
+            let peer = target.peer_id();
+            let (counter, queue) = peers.entry(peer).or_default();
+            let Some(guard) = InflightGuard::admit(peer, counter) else {
+                continue;
+            };
+            if queue.as_ref().is_some_and(|q| q.tx.is_closed()) {
+                *queue = None;
+            }
+            let worker = queue.get_or_insert_with(|| {
+                let (tx, rx) = async_channel::bounded::<Delivery<C, Sendable>>(
+                    MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER,
+                );
+                let task = self.spawner.spawn(alloc::boxed::Box::pin(async move {
+                    while let Ok((target, msg, guard)) = rx.recv().await {
+                        deliver(target, &msg, guard).await;
+                    }
+                }));
+                OrderedQueue { tx, task }
+            });
+            if worker
+                .tx
+                .try_send((target, message.clone(), guard))
+                .is_err()
+            {
+                debug!("ordered subscriber unavailable");
             }
         }
     }
