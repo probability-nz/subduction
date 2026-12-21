@@ -122,9 +122,23 @@ test('disconnect aborts a pending long-poll handshake and releases the reader', 
   await aborted;
 });
 
-test('long-poll disconnect waits for cleanup and notifies each observer once', async ({ page }) => {
+test('a rejected handshake delivers the relay response', async ({ page }) => {
+  await page.route('**/lp/handshake', route => route.fulfill({ status: 401, body: 'rejected' }));
+  const reason = await page.evaluate(async () => {
+    const wire = await window.subduction.openLongPollTransport(location.origin);
+    try {
+      await wire.sendBytes(Uint8Array.of(1));
+      return new TextDecoder().decode(await wire.recvBytes());
+    } finally {
+      await wire.disconnect();
+    }
+  });
+  expect(reason).toBe('rejected');
+});
+
+test('disconnect discards queued replies, waits for cleanup and notifies observers once', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const original = window.fetch;
+    const polling = Promise.withResolvers<void>();
     const requests: string[] = [];
     const listeners: string[] = [];
     const started = Promise.withResolvers<void>();
@@ -136,36 +150,42 @@ test('long-poll disconnect waits for cleanup and notifies each observer once', a
       requests.push(path);
       if (path === '/relay/lp/handshake')
         return new Response('ok', { headers: { 'x-session-id': '11'.repeat(16) } });
-      if (path === '/relay/lp/recv')
+      if (path === '/relay/lp/recv') {
+        polling.resolve();
         return new Promise((_, reject) => request.signal.addEventListener('abort', () => reject(request.signal.reason)));
+      }
       if (path !== '/relay/lp/disconnect') throw new Error(path);
       started.resolve();
       await release.promise;
       return new Response(null, { status: 204 });
     };
-    try {
-      const wire = await window.subduction.openLongPollTransport(location.origin + '/relay/');
-      wire.onDisconnect(() => listeners.push('first'));
-      wire.onDisconnect(() => listeners.push('second'));
-      await wire.sendBytes(Uint8Array.of(1));
-      await wire.recvBytes();
-      const closing = Promise.all([wire.disconnect(), wire.disconnect()]).then(() => { closed = true; });
-      await started.promise;
-      await new Promise(resolve => setTimeout(resolve, 0));
-      const early = closed;
-      release.resolve();
-      await closing;
-      wire.onDisconnect(() => listeners.push('late'));
-      await Promise.resolve();
-      return { early, listeners, requests };
-    } finally {
-      release.resolve();
-      window.fetch = original;
-    }
+    const wire = await window.subduction.openLongPollTransport(location.origin + '/relay/');
+    wire.onDisconnect(() => listeners.push('first'));
+    wire.onDisconnect(() => listeners.push('second'));
+    await wire.sendBytes(Uint8Array.of(1));
+    await polling.promise; // Leave the handshake reply queued.
+    const closing = Promise.all([wire.disconnect(), wire.disconnect()]).then(() => { closed = true; });
+    await started.promise;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const early = closed;
+    release.resolve();
+    await closing;
+    wire.onDisconnect(() => listeners.push('late'));
+    const discarded = await wire.recvBytes().then(() => false, () => true);
+    return { early, discarded, listeners, requests };
   });
+  expect(result.discarded).toBe(true);
   expect(result.early).toBe(false);
   expect(result.requests).toEqual(['/relay/lp/handshake', '/relay/lp/recv', '/relay/lp/disconnect']);
   expect(result.listeners).toEqual(['first', 'second', 'late']);
+});
+
+test('long-poll setup rejects when WeakRef is unavailable', async ({ page }) => {
+  const rejected = await page.evaluate(async () => {
+    Reflect.deleteProperty(globalThis, 'WeakRef');
+    return window.subduction.openLongPollTransport(location.origin).then(() => false, () => true);
+  });
+  expect(rejected).toBe(true);
 });
 
 test('long-poll rejects invalid base URLs before opening a wire', async ({ page }) => {
@@ -178,82 +198,47 @@ test('long-poll rejects invalid base URLs before opening a wire', async ({ page 
   expect(invalid).toBe(0);
 });
 
-test('a failed upload ends the managed long poll without replaying frames', async ({ page }) => {
-  const result = await page.evaluate(async () => {
-    const original = window.fetch;
-    let uploads = 0, disconnects = 0, pollAborted = false;
-    const redirects = new Set<string>();
-    window.fetch = async input => {
-      const request = input as Request;
-      redirects.add(request.redirect);
-      switch (new URL(request.url).pathname) {
-        case '/lp/handshake':
+for (const failure of ['503', 'timeout'] as const) {
+  test(`an upload ${failure} closes the long poll without replay`, async ({ page }) => {
+    if (failure === 'timeout') await page.clock.install();
+    const check = await page.evaluateHandle(async failure => {
+      const started = Promise.withResolvers<void>();
+      const redirects = new Set<string>();
+      const aborted: string[] = [];
+      const requests: string[] = [];
+      window.fetch = async input => {
+        const { url, signal, redirect } = input as Request;
+        const path = new URL(url).pathname;
+        requests.push(path);
+        redirects.add(redirect);
+        if (path === '/lp/handshake')
           return new Response('reply', { headers: { 'x-session-id': '11'.repeat(16) } });
-        case '/lp/recv':
-          return new Promise<Response>((_, reject) => request.signal.addEventListener('abort', () => {
-            pollAborted = true;
-            reject(request.signal.reason);
-          }));
-        case '/lp/send':
-          uploads++;
-          return new Response(null, { status: 503 });
-        case '/lp/disconnect':
-          disconnects++;
-          return new Response(null, { status: 204 });
-        default:
-          throw new Error(request.url);
-      }
-    };
-    const wire = await window.subduction.openLongPollTransport(location.origin);
-    try {
+        if (path === '/lp/disconnect') return new Response(null, { status: 204 });
+        if (path === '/lp/send') {
+          started.resolve();
+          if (failure === '503') return new Response(null, { status: 503 });
+        }
+        return new Promise<Response>((_, reject) => signal.addEventListener('abort', () => {
+          aborted.push(path);
+          reject(signal.reason);
+        }));
+      };
+      const wire = await window.subduction.openLongPollTransport(location.origin);
       const closed = new Promise<void>(resolve => wire.onDisconnect(resolve));
       await wire.sendBytes(Uint8Array.of(1));
       await wire.recvBytes();
       await wire.sendBytes(Uint8Array.of(2));
-      await closed;
-      return { uploads, disconnects, pollAborted, redirects: [...redirects] };
-    } finally {
-      await wire.disconnect();
-      window.fetch = original;
-    }
+      await started.promise;
+      return async () => {
+        await closed;
+        await wire.disconnect();
+        return { requests, aborted: aborted.sort(), redirects: [...redirects] };
+      };
+    }, failure);
+    if (failure === 'timeout') await page.clock.fastForward(61_000);
+    const result = await check.evaluate(read => read());
+    expect(result.requests).toEqual(['/lp/handshake', '/lp/recv', '/lp/send', '/lp/disconnect']);
+    expect(result.redirects).toEqual(['error']);
+    expect(result.aborted).toEqual(failure === '503' ? ['/lp/recv'] : ['/lp/recv', '/lp/send']);
   });
-  expect(result).toEqual({ uploads: 1, disconnects: 1, pollAborted: true, redirects: ['error'] });
-});
-
-test('a stalled upload times out, cancels the fetch and closes without replay', async ({ page }) => {
-  await page.clock.install();
-  const check = await page.evaluateHandle(async () => {
-    let uploads = 0;
-    const started = Promise.withResolvers<void>();
-    const aborted = Promise.withResolvers<void>();
-    window.fetch = async input => {
-      const request = input as Request;
-      switch (new URL(request.url).pathname) {
-        case '/lp/handshake':
-          return new Response('reply', { headers: { 'x-session-id': '11'.repeat(16) } });
-        case '/lp/send':
-          uploads++;
-          started.resolve();
-          request.signal.addEventListener('abort', () => aborted.resolve());
-          break;
-        case '/lp/disconnect':
-          return new Response(null, { status: 204 });
-      }
-      return new Promise<Response>((_, reject) => {
-        request.signal.addEventListener('abort', () => reject(request.signal.reason));
-      });
-    };
-    const wire = await window.subduction.openLongPollTransport(location.origin);
-    const closed = new Promise<void>(resolve => wire.onDisconnect(resolve));
-    await wire.sendBytes(Uint8Array.of(1));
-    await wire.recvBytes();
-    await wire.sendBytes(Uint8Array.of(2));
-    await started.promise;
-    return async () => {
-      await Promise.all([closed, aborted.promise]);
-      return uploads;
-    };
-  });
-  await page.clock.fastForward(61_000);
-  expect(await check.evaluate(result => result())).toBe(1);
-});
+}

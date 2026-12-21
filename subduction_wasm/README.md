@@ -50,15 +50,18 @@ The dialer should honour cancellation and reject if it could not open the wire.
 
 For HTTP long polling, import `openLongPollTransport` and use
 `connect: () => openLongPollTransport("https://relay.example")` in the
-example below. Use an absolute HTTP or HTTPS base URL without `/lp`,
-credentials, a query or a fragment. The first request starts when the node
-sends its challenge. Each fetch has a 60-second limit including the body read.
+example below. This transport requires `WeakRef`. Use an absolute HTTP or
+HTTPS base URL without `/lp`, credentials, a query or a fragment.
+Use a trusted relay because the client
+[does not limit response sizes](../design/protocol.md). The node starts
+the first request by sending its [challenge](../design/handshake.md).
+Each fetch has a 60-second limit including the body read.
 Closing the transport aborts pending requests and waits
 up to one second for the relay disconnect request. Each disconnect observer
 runs once, including observers registered after shutdown. If you use the
 transport directly, await `disconnect()` in a `finally` block. Garbage
-collection can release an abandoned transport on hosts with weak references,
-but a pending read whose handler retains the transport can keep it alive.
+collection can release an abandoned transport, but a pending read whose
+handler retains the transport can keep it alive.
 
 ```javascript
 const server = node.dial({

@@ -216,6 +216,15 @@ impl HttpLongPollTransport {
         self.inner.outbound_tx.close();
         self.outbound_rx.close();
         self.inner.inbound_reader.close();
+        // Discard queued frames on explicit shutdown. Driver shutdown must
+        // leave a signed rejection readable by the dialer.
+        if self.lifetime.is_some() {
+            while self.inner.inbound_reader.try_recv().is_ok() {}
+            while self.outbound_rx.try_recv().is_ok() {}
+            if let Some(mut pending) = self.inner.pending.try_lock() {
+                *pending = None;
+            }
+        }
         // Clear the cancel guard synchronously (try_lock avoids blocking close).
         if let Some(mut guard) = self.inner.cancel_guard.try_lock() {
             *guard = None;

@@ -115,6 +115,7 @@ rand = { version = "0.10.4", default-features = false }
 rayon = "1.11"
 redb = "4.1"
 reqwest = { version = "0.13.4", default-features = false }
+scopeguard = { version = "1.2", default-features = false }
 serde = { version = "1.0", default-features = false }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 sha1 = { version = "0.10", default-features = false }
