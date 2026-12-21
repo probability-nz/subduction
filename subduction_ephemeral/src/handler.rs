@@ -281,16 +281,14 @@ impl<Async: FutureForm, Conn: Clone + 'static, E: EphemeralPolicy<Async>, Clk: C
         // are dropped (fire-and-forget semantics) instead of parked on.
         //
         // The cap bounds how many sends can be *parked* per peer, not how
-        // long this publish may block: `run()` completes only when every
+        // long this publish may block: `fan_out` completes only when every
         // admitted send does, so a wedged subscriber parks this call until
         // the transport tears the connection down. Callers needing bounded
         // latency may wrap `publish` in a timeout — cancellation is
         // leak-free (guards release on drop) and abandons in-flight sends,
         // which requires the transport's `send` to be cancel-safe (the
         // bundled transports are).
-        if let Some(fan_out) = self.admit_fan_out(msg, targets).await {
-            fan_out.run().await;
-        }
+        fan_out(msg, self.admit(targets).await).await;
     }
 
     /// Subscribe to ephemeral messages for the given topics.
@@ -432,8 +430,13 @@ impl<Async: FutureForm, Conn, E, Clk, Sp> Handler<Async, Conn>
             // so a backpressured subscriber parks a detached task instead of
             // stalling inbound dispatch for this peer (and, transitively,
             // every publisher sharing a topic with the slow subscriber).
-            if let Some(fan_out) = self.dispatch(conn, message).await? {
-                self.spawner.spawn(Async::from_future(fan_out.run()));
+            if let Some((msg, subscribers)) = self.dispatch(conn, message).await {
+                let targets = self.connections.routes(&subscribers).await;
+                let admitted = self.admit(targets).await;
+                if !admitted.is_empty() {
+                    self.spawner
+                        .spawn(Async::from_future(fan_out(msg, admitted)));
+                }
             }
             Ok(())
         })
@@ -474,10 +477,10 @@ impl<
         &self,
         conn: &Authenticated<Conn, Async>,
         message: EphemeralMessage,
-    ) -> Result<Option<EphemeralFanOut<Conn, Async>>, EphemeralHandlerError<Conn::SendError>> {
+    ) -> Option<(EphemeralMessage, Vec<PeerId>)> {
         match message {
             EphemeralMessage::Ephemeral { .. } => {
-                return Ok(self.recv_ephemeral(conn, message).await);
+                return self.recv_ephemeral(conn, message).await;
             }
             EphemeralMessage::Subscribe { topics } => {
                 self.recv_subscribe(conn, topics).await;
@@ -490,53 +493,24 @@ impl<
                 debug!("received SubscribeRejected (informational)");
             }
         }
-        Ok(None)
+        None
     }
 
-    /// Admit `targets` against the per-peer in-flight cap, incrementing the
-    /// counter for each admitted connection.
-    ///
-    /// Connections whose peer is already at
-    /// [`MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER`] are dropped from the
-    /// fan-out — fire-and-forget semantics make dropping safe, and it stops
-    /// a wedged connection from accumulating parked send tasks. Returns
-    /// `None` when nothing was admitted.
-    async fn admit_fan_out(
+    /// Claim a slot per destination before spawning. A saturated peer skips
+    /// this update without blocking any of the other subscribers.
+    async fn admit(
         &self,
-        message: EphemeralMessage,
         targets: Vec<Authenticated<Conn, Async>>,
-    ) -> Option<EphemeralFanOut<Conn, Async>> {
-        let admitted: Vec<(Authenticated<Conn, Async>, InflightGuard)> = {
-            let mut inflight = self.inflight_sends.lock().await;
-            targets
-                .into_iter()
-                .filter_map(|conn| {
-                    let peer = conn.peer_id();
-                    let counter = inflight
-                        .entry(peer)
-                        .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
-
-                    let admitted = InflightGuard::admit(counter);
-                    if admitted.is_none() {
-                        debug!(
-                            peer = %peer,
-                            cap = MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER,
-                            "ephemeral send dropped: peer at in-flight cap"
-                        );
-                    }
-                    admitted.map(|guard| (conn, guard))
-                })
-                .collect()
-        };
-
-        if admitted.is_empty() {
-            return None;
-        }
-
-        Some(EphemeralFanOut {
-            message,
-            targets: admitted,
-        })
+    ) -> Vec<(Authenticated<Conn, Async>, InflightGuard)> {
+        let mut peers = self.inflight_sends.lock().await;
+        targets
+            .into_iter()
+            .filter_map(|conn| {
+                let peer = conn.peer_id();
+                let counter = peers.entry(peer).or_default();
+                InflightGuard::admit(peer, counter).map(|guard| (conn, guard))
+            })
+            .collect()
     }
 
     /// Handle an inbound signed ephemeral message from a peer.
@@ -557,7 +531,7 @@ impl<
         &self,
         conn: &Authenticated<Conn, Async>,
         message: EphemeralMessage,
-    ) -> Option<EphemeralFanOut<Conn, Async>> {
+    ) -> Option<(EphemeralMessage, Vec<PeerId>)> {
         let EphemeralMessage::Ephemeral(ref signed) = message else {
             return None;
         };
@@ -720,16 +694,7 @@ impl<
             .filter_authorized_subscribers(id, subscriber_peers)
             .await;
 
-        // Collect target connections while holding the lock, then drop it
-        // before awaiting sends to avoid holding the mutex across .await.
-        let targets: Vec<Authenticated<Conn, Async>> =
-            self.connections.routes(&authorized_peers).await;
-
-        // Forward the original signed message as-is (preserving sender +
-        // signature). The returned fan-out is spawned by `handle` OFF this
-        // peer's dispatch permit; peers at their in-flight cap were dropped
-        // by `admit_fan_out`.
-        self.admit_fan_out(message, targets).await
+        Some((message, authorized_peers))
     }
 
     /// Handle a subscribe request from a peer.
@@ -792,60 +757,29 @@ impl<
     }
 }
 
-/// Deferred fan-out of an ephemeral payload to subscriber connections.
-///
-/// Built on the dispatch path but **run off it**: [`EphemeralHandler`]'s
-/// `handle` spawns [`run`](Self::run) via the handler's spawner, so a
-/// backpressured subscriber parks a detached task instead of holding the
-/// originating peer's dispatch permit. `publish` runs it inline (the
-/// application controls its own concurrency there).
-///
-/// Each target carries the [`InflightGuard`] claimed for it during
-/// admission, so its slot in the per-peer budget is released exactly when
-/// its send completes — or when the fan-out future is dropped without
-/// running (cancellation, abort, a spawner that never polls). Counters
-/// cannot leak.
-struct EphemeralFanOut<Conn: Clone + 'static, Async: FutureForm> {
+/// Each send holds its own slot until completion or cancellation. A slow
+/// subscriber cannot keep a healthy subscriber's slot occupied.
+async fn fan_out<C, A>(
     message: EphemeralMessage,
-    targets: Vec<(Authenticated<Conn, Async>, InflightGuard)>,
+    targets: Vec<(Authenticated<C, A>, InflightGuard)>,
+) where
+    A: FutureForm,
+    C: Connection<A, EphemeralMessage>,
+{
+    let mut sends: FuturesUnordered<_> = targets
+        .into_iter()
+        .map(|(conn, guard)| deliver(conn, &message, guard))
+        .collect();
+    while sends.next().await.is_some() {}
 }
 
-impl<Conn, Async> EphemeralFanOut<Conn, Async>
+async fn deliver<C, A>(target: Authenticated<C, A>, msg: &EphemeralMessage, _guard: InflightGuard)
 where
-    Conn: Connection<Async, EphemeralMessage> + Clone + 'static,
-    Async: FutureForm,
+    A: FutureForm,
+    C: Connection<A, EphemeralMessage>,
 {
-    /// Send the payload to every admitted target concurrently.
-    ///
-    /// Sends run via `FuturesUnordered` so one slow target can't
-    /// head-of-line block the others. Failures are logged and dropped
-    /// (fire-and-forget). Each target's [`InflightGuard`] is dropped the
-    /// moment its own send completes, re-admitting that peer for future
-    /// fan-outs — a wedged sibling target does not pin it.
-    async fn run(self) {
-        let Self { message, targets } = self;
-        let msg = &message;
-
-        let mut sends: FuturesUnordered<_> = targets
-            .into_iter()
-            .map(|(conn, guard)| async move {
-                let result = conn.send(msg).await;
-                // Release this peer's budget slot as soon as *its* send
-                // finishes, independent of the other targets.
-                drop(guard);
-                (conn.peer_id(), result)
-            })
-            .collect();
-
-        while let Some((peer, result)) = sends.next().await {
-            if let Err(e) = result {
-                debug!(
-                    %peer,
-                    error = %e,
-                    "ephemeral fan-out send failed"
-                );
-            }
-        }
+    if let Err(e) = target.send(msg).await {
+        debug!(peer = %target.peer_id(), error = %e, "ephemeral fan-out send failed");
     }
 }
 
@@ -866,11 +800,12 @@ impl InflightGuard {
     /// Claim a slot against [`MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER`].
     ///
     /// Returns `None` when the peer is at its cap.
-    fn admit(counter: &Arc<AtomicUsize>) -> Option<Self> {
+    fn admit(peer: PeerId, counter: &Arc<AtomicUsize>) -> Option<Self> {
         counter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER).then_some(n + 1)
             })
+            .inspect_err(|_| debug!(%peer, cap = MAX_INFLIGHT_EPHEMERAL_SENDS_PER_PEER, "ephemeral send dropped: peer at in-flight cap"))
             .ok()
             .map(|_| Self(Arc::clone(counter)))
     }
