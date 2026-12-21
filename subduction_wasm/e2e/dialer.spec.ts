@@ -219,3 +219,41 @@ test('a failed upload ends the managed long poll without replaying frames', asyn
   });
   expect(result).toEqual({ uploads: 1, disconnects: 1, pollAborted: true, redirects: ['error'] });
 });
+
+test('a stalled upload times out, cancels the fetch and closes without replay', async ({ page }) => {
+  await page.clock.install();
+  const check = await page.evaluateHandle(async () => {
+    let uploads = 0;
+    const started = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    window.fetch = async input => {
+      const request = input as Request;
+      switch (new URL(request.url).pathname) {
+        case '/lp/handshake':
+          return new Response('reply', { headers: { 'x-session-id': '11'.repeat(16) } });
+        case '/lp/send':
+          uploads++;
+          started.resolve();
+          request.signal.addEventListener('abort', () => aborted.resolve());
+          break;
+        case '/lp/disconnect':
+          return new Response(null, { status: 204 });
+      }
+      return new Promise<Response>((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason));
+      });
+    };
+    const wire = await window.subduction.openLongPollTransport(location.origin);
+    const closed = new Promise<void>(resolve => wire.onDisconnect(resolve));
+    await wire.sendBytes(Uint8Array.of(1));
+    await wire.recvBytes();
+    await wire.sendBytes(Uint8Array.of(2));
+    await started.promise;
+    return async () => {
+      await Promise.all([closed, aborted.promise]);
+      return uploads;
+    };
+  });
+  await page.clock.fastForward(61_000);
+  expect(await check.evaluate(result => result())).toBe(1);
+});

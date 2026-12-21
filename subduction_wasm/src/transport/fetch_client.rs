@@ -91,6 +91,16 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
         async move {
             let controller = web_sys::AbortController::new()
                 .map_err(|e| FetchHttpError::RequestInit(format!("{e:?}")))?;
+            // Allow a full server poll plus another interval for network delay.
+            // One timer covers both the response headers and the body read.
+            let timeout = i32::try_from(subduction_http_longpoll::DEFAULT_POLL_TIMEOUT_SECS * 2000)
+                .unwrap_or(i32::MAX);
+            let abort = controller.clone();
+            let callback = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || abort.abort());
+            let _timer = crate::timer::ClearTimer(crate::timer::set_timeout(
+                callback.as_ref().unchecked_ref(),
+                timeout,
+            ));
             let opts = web_sys::RequestInit::new();
             opts.set_signal(Some(&controller.signal()));
             opts.set_redirect(web_sys::RequestRedirect::Error);

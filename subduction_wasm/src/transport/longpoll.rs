@@ -39,7 +39,7 @@ impl Timeout<Local> for JsTimeout {
             let delay = js_sys::Promise::new(&mut |resolve, _| {
                 timer_id = timer::set_timeout(&resolve, ms);
             });
-            let _timer = ClearTimer(timer_id);
+            let _timer = timer::ClearTimer(timer_id);
             let delay_fut = JsFuture::from(delay);
             pin_mut!(fut, delay_fut);
             match select(fut, delay_fut).await {
@@ -87,13 +87,6 @@ impl Clock<Local> for JsTimeout {
                 .await;
         }
         .boxed_local()
-    }
-}
-
-struct ClearTimer(JsValue);
-impl Drop for ClearTimer {
-    fn drop(&mut self) {
-        timer::clear_timeout(&self.0);
     }
 }
 

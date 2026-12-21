@@ -52,7 +52,8 @@ For HTTP long polling, import `openLongPollTransport` and use
 `connect: () => openLongPollTransport("https://relay.example")` in the
 example below. Use an absolute HTTP or HTTPS base URL without `/lp`,
 credentials, a query or a fragment. The first request starts when the node
-sends its challenge. Closing the transport aborts pending requests and waits
+sends its challenge. Each fetch has a 60-second limit including the body read.
+Closing the transport aborts pending requests and waits
 up to one second for the relay disconnect request. Each disconnect observer
 runs once, including observers registered after shutdown. If you use the
 transport directly, await `disconnect()` in a `finally` block. Garbage
