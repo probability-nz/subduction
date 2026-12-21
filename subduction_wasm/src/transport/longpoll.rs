@@ -173,6 +173,77 @@ fn make_client(url: &str) -> HttpLongPollClient<FetchHttpClient> {
     HttpLongPollClient::new(url, FetchHttpClient::new())
 }
 
+// Keep cancellation independent of pending reads and writes. Those borrow
+// the driver until completion, even when JS has dropped the transport.
+struct CloseOnDrop(HttpLongPollTransport);
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+// The task ends after both fetch loops stop and the bounded disconnect
+// request finishes. Share that completion with all callers and observers.
+#[wasm_bindgen(inline_js = r#"
+// A listener can capture its own transport. The background task must
+// not retain that cycle, or the close handle can never be finalized.
+function notify(ref) { ref.deref()?.(); }
+export function managedLongPoll(driver, done, close) {
+    let finish;
+    const stopped = new Promise(resolve => { finish = resolve; });
+    if (typeof WeakRef === "function") done.then(notify.bind(null, new WeakRef(finish)));
+    else done.then(finish);
+    return {
+        sendBytes(bytes) { return driver.sendBytes(bytes); },
+        recvBytes() { return driver.recvBytes(); },
+        disconnect() { close(); return done.then(finish); },
+        onDisconnect(callback) {
+            stopped.then(() => callback()).catch(error => console.error("onDisconnect callback threw", error));
+        },
+    };
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = managedLongPoll)]
+    fn managed_long_poll(
+        driver: JsValue,
+        done: js_sys::Promise,
+        close: JsValue,
+    ) -> super::JsTransport;
+}
+
+/// Create a fresh transport for each `Subduction.dial` attempt.
+/// Pass the server base URL without the `/lp` suffix. The dialer owns authentication.
+///
+/// # Errors
+/// Rejects non-HTTP URLs, credentials, queries and fragments.
+#[wasm_bindgen(js_name = openLongPollTransport)]
+pub async fn open_long_poll_transport(address: String) -> Result<super::JsTransport, JsValue> {
+    let url = web_sys::Url::new(&address)?;
+    if !matches!(url.protocol().as_str(), "http:" | "https:")
+        || !url.username().is_empty()
+        || !url.password().is_empty()
+        || url.href().contains(['?', '#'])
+    {
+        return Err(js_sys::TypeError::new(
+            "Expected an HTTP(S) base URL without credentials, query or fragment",
+        )
+        .into());
+    }
+    let (wire, task) = make_client(&url.href()).open_transport().await;
+    let done = wasm_bindgen_futures::future_to_promise(async move {
+        task.await;
+        Ok(JsValue::UNDEFINED)
+    });
+    let guard = CloseOnDrop(wire.clone());
+    let close = Closure::<dyn Fn()>::new(move || guard.0.close());
+    Ok(managed_long_poll(
+        WasmHttpLongPoll::new(wire).into(),
+        done,
+        close.into_js_value(),
+    ))
+}
+
 fn host_from_url(url: &str) -> String {
     let without_scheme = url.find("://").map_or(url, |i| &url[i + 3..]);
     without_scheme

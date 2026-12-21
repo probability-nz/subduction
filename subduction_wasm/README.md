@@ -48,6 +48,17 @@ structural `Transport` for one attempt. The node runs the handshake, registers
 the authenticated peer, and optionally calls the dialer again using `retry`.
 The dialer should honour cancellation and reject if it could not open the wire.
 
+For HTTP long polling, import `openLongPollTransport` and use
+`connect: () => openLongPollTransport("https://relay.example")` in the
+example below. Use an absolute HTTP or HTTPS base URL without `/lp`,
+credentials, a query or a fragment. The first request starts when the node
+sends its challenge. Closing the transport aborts pending requests and waits
+up to one second for the relay disconnect request. Each disconnect observer
+runs once, including observers registered after shutdown. If you use the
+transport directly, await `disconnect()` in a `finally` block. Garbage
+collection can release an abandoned transport on hosts with weak references,
+but a pending read whose handler retains the transport can keep it alive.
+
 ```javascript
 const server = node.dial({
   // openTransport is supplied by the application, not by Subduction.
