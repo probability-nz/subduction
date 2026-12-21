@@ -38,7 +38,10 @@ use subduction_core::{
 use subduction_crypto::{nonce::Nonce, signer::Signer};
 
 use crate::{
-    SESSION_ID_HEADER, error::ClientError, http_client::HttpClient, session::SessionId,
+    SESSION_ID_HEADER,
+    error::ClientError,
+    http_client::{HttpClient, HttpResponse},
+    session::SessionId,
     transport::HttpLongPollTransport,
 };
 
@@ -223,6 +226,74 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
 }
 
 impl<H> HttpLongPollClient<H> {
+    /// Open a byte transport for a local dialer that owns authentication.
+    /// The first outbound frame is its challenge. Deliver the HTTP reply
+    /// before polling so no application frame can overtake it.
+    /// Drive the returned future until the transport disconnects.
+    pub async fn open_transport(self) -> (HttpLongPollTransport, impl Future<Output = ()>)
+    where
+        H: HttpClient<Local> + 'static,
+    {
+        let conn = HttpLongPollTransport::with_peer(None);
+        let (tx, cancel) = async_channel::bounded(1);
+        conn.set_cancel_guard(tx).await;
+        let wire = conn.clone();
+        let conn = conn.with_client_lifetime(cancel.clone());
+        let task = async move {
+            let setup = async {
+                let challenge = wire.pull_outbound().await.ok()?;
+                let response =
+                    post_challenge::<Local, H>(self.http.clone(), &self.base_url, challenge)
+                        .await
+                        .ok()?;
+                // A rejection is a protocol frame too. Let the dialer interpret it.
+                if response.status == 401 {
+                    wire.push_inbound(response.body).await.ok()?;
+                    return None;
+                }
+                let (id, batch) = session_headers(&response).ok()?;
+                let session = (id?, batch);
+                wire.push_inbound(response.body).await.ok()?;
+                Some(session)
+            };
+            let futures::future::Either::Right((Some((id, batch)), _)) =
+                select(core::pin::pin!(cancel.recv()), core::pin::pin!(setup)).await
+            else {
+                wire.close();
+                return;
+            };
+            let base = self.base_url;
+            futures::join!(
+                poll_loop::<Local, H>(
+                    self.http.clone(),
+                    format!("{base}/lp/recv"),
+                    id,
+                    wire.clone(),
+                    cancel.clone()
+                ),
+                send_loop::<Local, H>(
+                    self.http.clone(),
+                    format!("{base}/lp/send"),
+                    id,
+                    wire.clone(),
+                    cancel.clone(),
+                    batch
+                )
+            );
+            let disconnect = self.http.post(
+                &format!("{base}/lp/disconnect"),
+                &[(SESSION_ID_HEADER, &id.to_hex())],
+                Vec::new(),
+            );
+            let _result = select(
+                disconnect,
+                futures_timer::Delay::new(Duration::from_secs(1)),
+            )
+            .await;
+        };
+        (conn, task)
+    }
+
     /// Connect to the server with a known peer ID.
     ///
     /// The [`FutureForm`] variant `Async` is inferred from the HTTP client `H`:
@@ -414,6 +485,34 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
 // Handshake adapter (single generic implementation)
 // ---------------------------------------------------------------------------
 
+async fn post_challenge<A: FutureForm, H: HttpClient<A>>(
+    http: H,
+    base: &str,
+    bytes: Vec<u8>,
+) -> Result<HttpResponse, ClientError> {
+    http.post(
+        &format!("{base}/lp/handshake"),
+        &[("content-type", "application/octet-stream")],
+        bytes,
+    )
+    .await
+    .map_err(|e| ClientError::Request(e.to_string()))
+}
+
+fn session_headers(resp: &HttpResponse) -> Result<(Option<SessionId>, bool), ClientError> {
+    if resp.status != 200 {
+        return Err(ClientError::UnexpectedStatus {
+            status: resp.status,
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        });
+    }
+    let id = resp.header(SESSION_ID_HEADER).and_then(SessionId::from_hex);
+    let batch = resp
+        .header(crate::SEND_BATCH_HEADER)
+        .is_some_and(crate::batch::is_batch);
+    Ok((id, batch))
+}
+
 /// Client-side handshake adapter for HTTP.
 ///
 /// In the `initiate` flow:
@@ -437,15 +536,8 @@ impl<Async: FutureForm, H: HttpClient<Async>> handshake::Handshake<Async>
     type Error = ClientError;
 
     fn send(&mut self, bytes: Vec<u8>) -> Async::Future<'_, Result<(), Self::Error>> {
-        let url = format!("{}/lp/handshake", self.base_url);
-        let http = self.http.clone();
-
         Async::from_future(async move {
-            let resp = http
-                .post(&url, &[("content-type", "application/octet-stream")], bytes)
-                .await
-                .map_err(|e| ClientError::Request(e.to_string()))?;
-
+            let resp = post_challenge::<Async, H>(self.http.clone(), &self.base_url, bytes).await?;
             if resp.status == 401 {
                 return Err(ClientError::HandshakeRejected {
                     reason: match HandshakeMessage::try_decode(&resp.body) {
@@ -457,17 +549,9 @@ impl<Async: FutureForm, H: HttpClient<Async>> handshake::Handshake<Async>
                 });
             }
 
-            if resp.status != 200 {
-                return Err(ClientError::UnexpectedStatus {
-                    status: resp.status,
-                    body: String::from_utf8_lossy(&resp.body).into_owned(),
-                });
-            }
-
-            self.session_id = resp.header(SESSION_ID_HEADER).and_then(SessionId::from_hex);
-            self.batch_send = resp
-                .header(crate::SEND_BATCH_HEADER)
-                .is_some_and(crate::batch::is_batch);
+            let (id, batch) = session_headers(&resp)?;
+            self.session_id = id;
+            self.batch_send = batch;
             self.response_bytes = Some(resp.body);
             Ok(())
         })
