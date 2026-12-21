@@ -41,7 +41,7 @@ use crate::{
     DEFAULT_MAX_BODY_SIZE, DEFAULT_POLL_TIMEOUT_SECS, SESSION_ID_HEADER,
     error::ServerError,
     session::{SessionEntry, SessionId, SessionStore},
-    transport::HttpLongPollTransport,
+    transport::{BodyError, HttpLongPollTransport},
 };
 
 /// Server-side handler state, shared across request handlers.
@@ -243,8 +243,11 @@ impl<
 
                 let response_bytes = response_bytes.ok_or(ServerError::HandshakeNoResponse)?;
 
-                Ok(Response::builder()
-                    .status(StatusCode::OK)
+                let mut response = Response::builder().status(StatusCode::OK);
+                if self.max_body_size >= crate::batch::MAX_BYTES {
+                    response = response.header(crate::SEND_BATCH_HEADER, crate::batch::MEDIA_TYPE);
+                }
+                Ok(response
                     .header(SESSION_ID_HEADER, session_id.to_hex())
                     .header("content-type", "application/octet-stream")
                     .body(Full::new(Bytes::from(response_bytes)))?)
@@ -268,7 +271,7 @@ impl<
 
     /// Handle `POST /lp/send`.
     ///
-    /// The client sends a binary-encoded message in the body.
+    /// The client sends a single frame or a negotiated batch.
     async fn handle_send(
         &self,
         req: Request<Incoming>,
@@ -280,7 +283,17 @@ impl<
             .await
             .ok_or(ServerError::SessionNotFound)?;
 
-        let body = read_body(req, self.max_body_size).await?;
+        let batch = req
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(crate::batch::is_batch);
+        let limit = if batch {
+            self.max_body_size.min(crate::batch::MAX_BYTES)
+        } else {
+            self.max_body_size
+        };
+        let body = read_body(req, limit).await?;
 
         tracing::debug!(
             peer = %entry.peer_id,
@@ -288,14 +301,13 @@ impl<
             "POST /lp/send"
         );
 
-        entry
-            .connection
-            .push_inbound(body)
-            .await
-            .map_err(|_| ServerError::ChanSend)?;
-
+        let status = match entry.connection.push_body(batch, body).await {
+            Ok(()) => StatusCode::NO_CONTENT,
+            Err(BodyError::Malformed) => StatusCode::BAD_REQUEST,
+            Err(BodyError::Closed) => return Err(ServerError::ChanSend),
+        };
         Ok(Response::builder()
-            .status(StatusCode::NO_CONTENT)
+            .status(status)
             .body(Full::new(Bytes::new()))?)
     }
 
@@ -315,14 +327,22 @@ impl<
 
         tracing::debug!(peer = %entry.peer_id, "POST /lp/recv: waiting");
 
-        let pull_fut = Sendable::from_future(async move { entry.connection.pull_outbound().await });
+        // Wildcards from legacy clients do not opt in.
+        let batch = req
+            .headers()
+            .get_all("accept")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|kind| kind.trim().eq_ignore_ascii_case(crate::batch::MEDIA_TYPE));
+        let pull_fut = Sendable::from_future(entry.connection.pull_body(batch));
 
         match self.timeout.timeout(self.poll_timeout, pull_fut).await {
-            Ok(Ok(bytes)) => {
+            Ok(Ok((kind, bytes))) => {
                 tracing::debug!(bytes = bytes.len(), "POST /lp/recv: delivering");
                 Ok(Response::builder()
                     .status(StatusCode::OK)
-                    .header("content-type", "application/octet-stream")
+                    .header("content-type", kind)
                     .body(Full::new(Bytes::from(bytes)))?)
             }
             Ok(Err(_)) => {

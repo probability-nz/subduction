@@ -20,6 +20,11 @@ pub trait HttpClient<Async: FutureForm>: Clone {
     /// The error type for HTTP operations.
     type Error: core::error::Error + 'static;
 
+    /// Set this only if responses retain the Content-Type header. Older
+    /// adapters may forward only the session ID and cannot distinguish a
+    /// batch from a single frame.
+    const PRESERVES_CONTENT_TYPE: bool = false;
+
     /// Send an HTTP POST request and return the response.
     fn post(
         &self,
@@ -43,13 +48,17 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    pub(crate) fn supports_batch_uploads(&self) -> bool {
+        self.header(crate::SEND_BATCH_HEADER)
+            .is_some_and(crate::batch::is_batch)
+    }
+
     /// Look up a response header by name (case-insensitive).
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        let lower = name.to_lowercase();
         self.headers
             .iter()
-            .find(|(k, _)| k == &lower)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 }

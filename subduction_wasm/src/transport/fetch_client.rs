@@ -73,6 +73,8 @@ impl Default for FetchHttpClient {
 impl HttpClient<future_form::Local> for FetchHttpClient {
     type Error = FetchHttpError;
 
+    const PRESERVES_CONTENT_TYPE: bool = true;
+
     fn post(
         &self,
         url: &str,
@@ -141,7 +143,11 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
 
             // Extract specific headers we care about (Headers iterator not
             // available in all environments, so we look up known keys).
-            for key in &[subduction_http_longpoll::SESSION_ID_HEADER, "content-type"] {
+            for key in &[
+                subduction_http_longpoll::SESSION_ID_HEADER,
+                subduction_http_longpoll::SEND_BATCH_HEADER,
+                "content-type",
+            ] {
                 if let Ok(Some(value)) = resp_headers.get(key) {
                     header_pairs.push((key.to_lowercase(), value));
                 }

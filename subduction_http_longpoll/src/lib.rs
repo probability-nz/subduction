@@ -43,6 +43,11 @@
 //!     │ ◄────────────────────────────────────── │
 //! ```
 //!
+//! On receive, clients can explicitly accept `application/vnd.subduction.batch.v1`
+//! alongside `application/octet-stream`. Clients may also upload batches when
+//! the handshake advertises that media type in `X-Subduction-Send`.
+//! Each frame in a batch starts with its four-byte big-endian length.
+//!
 //! # Architecture
 //!
 //! The server maintains per-session state with async channels that mirror
@@ -60,6 +65,7 @@
 
 extern crate alloc;
 
+mod batch;
 pub mod client;
 pub mod error;
 pub mod http_client;
@@ -82,3 +88,6 @@ pub const DEFAULT_MAX_BODY_SIZE: usize = 50 * 1024 * 1024;
 
 /// Session ID header name.
 pub const SESSION_ID_HEADER: &str = "x-session-id";
+
+/// Handshake response header advertising the supported upload batch format.
+pub const SEND_BATCH_HEADER: &str = "x-subduction-send";

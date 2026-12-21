@@ -242,3 +242,50 @@ for (const failure of ['503', 'timeout'] as const) {
     expect(result.aborted).toEqual(failure === '503' ? ['/lp/recv'] : ['/lp/recv', '/lp/send']);
   });
 }
+
+test('long-poll batches queued uploads only when advertised and unpacks poll responses', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const batch = 'application/vnd.subduction.batch.v1';
+    const uploads: [string | null, number[]][] = [];
+    const received: number[] = [];
+    for (const advertised of [false, true]) {
+      const ready = Promise.withResolvers<void>();
+      const sent = Promise.withResolvers<void>();
+      let polls = 0;
+      window.fetch = async input => {
+        const req = input as Request;
+        switch (new URL(req.url).pathname) {
+          case '/lp/handshake': {
+            await ready.promise;
+            const headers = new Headers({ 'x-session-id': '11'.repeat(16) });
+            if (advertised) headers.set('x-subduction-send', batch);
+            return new Response(Uint8Array.of(1), { headers });
+          }
+          case '/lp/send':
+            uploads.push([req.headers.get('content-type'), [...new Uint8Array(await req.arrayBuffer())]]);
+            if (uploads.length === (advertised ? 3 : 2)) sent.resolve();
+            return new Response(null, { status: 204 });
+          case '/lp/recv':
+            if (polls++ === 0 && req.headers.get('accept')?.includes(batch))
+              return new Response(Uint8Array.of(0,0,0,1,4, 0,0,0,1,5), { headers: { 'content-type': batch } });
+            return new Promise<Response>((_, reject) => req.signal.addEventListener('abort', () => reject(req.signal.reason)));
+          default:
+            return new Response(null, { status: 204 });
+        }
+      };
+      const wire = await window.subduction.openLongPollTransport(location.origin);
+      for (const n of [1, 2, 3]) await wire.sendBytes(Uint8Array.of(n));
+      ready.resolve();
+      await sent.promise;
+      for (let i = 0; i < 3; i++) received.push(...await wire.recvBytes());
+      await wire.disconnect();
+    }
+    return { uploads, received };
+  });
+  expect(result.uploads).toEqual([
+    ['application/octet-stream', [2]],
+    ['application/octet-stream', [3]],
+    ['application/vnd.subduction.batch.v1', [0,0,0,1,2, 0,0,0,1,3]],
+  ]);
+  expect(result.received).toEqual([1, 4, 5, 1, 4, 5]);
+});

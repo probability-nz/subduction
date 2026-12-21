@@ -1579,7 +1579,7 @@ async fn handle_http_longpoll<H: CliWireHandler>(
                 );
                 resp.headers_mut().insert(
                     hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                    HeaderValue::from_static("X-Session-Id"),
+                    HeaderValue::from_static("X-Session-Id, X-Subduction-Send"),
                 );
                 resp.headers_mut()
                     .insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
@@ -1629,7 +1629,7 @@ async fn handle_http_longpoll<H: CliWireHandler>(
             // Expose custom headers so the browser can read them
             parts.headers.insert(
                 hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static("X-Session-Id"),
+                HeaderValue::from_static("X-Session-Id, X-Subduction-Send"),
             );
 
             Ok::<_, hyper::Error>(hyper::Response::from_parts(parts, body))

@@ -31,9 +31,16 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 1024;
 /// Channel capacity for inbound messages (client → server via `/lp/send`).
 const INBOUND_CHANNEL_CAPACITY: usize = 128;
 
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    Malformed,
+    Closed,
+}
+
 /// An outbound message, plus its enqueue instant under the `metrics` feature so
 /// the drain side can record queue dwell. Without the feature the timestamp
 /// field is gone — a zero-overhead newtype, and no `std::time` on wasm.
+#[derive(Debug)]
 struct Outbound {
     bytes: Vec<u8>,
     #[cfg(feature = "metrics")]
@@ -63,6 +70,8 @@ struct Inner {
 
     /// Raw bytes from `send_bytes()` / `call()` → picked up by `/lp/recv` handler.
     outbound_tx: async_channel::Sender<Outbound>,
+    // A frame that didn't fit must precede the queue, even across cloned handles.
+    pending: Mutex<Option<Outbound>>,
 
     /// Raw bytes from `/lp/send` handler → picked up by `recv_bytes()`.
     inbound_writer: async_channel::Sender<Vec<u8>>,
@@ -105,6 +114,7 @@ impl HttpLongPollTransport {
                 chan_id,
                 peer_id,
                 outbound_tx,
+                pending: Mutex::new(None),
                 inbound_writer,
                 inbound_reader,
                 cancel_guard: Mutex::new(None),
@@ -149,6 +159,22 @@ impl HttpLongPollTransport {
         self.inner.inbound_writer.send(bytes).await
     }
 
+    /// Validate a batch before exposing any frame to the receiver.
+    pub(crate) async fn push_body(&self, batch: bool, body: Vec<u8>) -> Result<(), BodyError> {
+        if batch {
+            for frame in crate::batch::decode(&body).ok_or(BodyError::Malformed)? {
+                self.push_inbound(frame.to_vec())
+                    .await
+                    .map_err(|_| BodyError::Closed)?;
+            }
+        } else {
+            self.push_inbound(body)
+                .await
+                .map_err(|_| BodyError::Closed)?;
+        }
+        Ok(())
+    }
+
     /// Pull the next outbound bytes destined for the client (via `POST /lp/recv`).
     ///
     /// Blocks until bytes are available or the channel closes.
@@ -157,8 +183,34 @@ impl HttpLongPollTransport {
     ///
     /// Returns an error if the outbound channel is closed.
     pub async fn pull_outbound(&self) -> Result<Vec<u8>, async_channel::RecvError> {
-        let item = self.outbound_rx.recv().await?;
+        self.pull_body(false).await.map(|(_, bytes)| bytes)
+    }
 
+    pub(crate) async fn pull_body(
+        &self,
+        batch: bool,
+    ) -> Result<(&'static str, Vec<u8>), async_channel::RecvError> {
+        let mut pending = self.inner.pending.lock().await;
+        let item = match pending.take() {
+            Some(item) => item,
+            None => self.outbound_rx.recv().await?,
+        };
+        let first = self.record_delivery(item);
+        if !batch {
+            return Ok(("application/octet-stream", first));
+        }
+        Ok(crate::batch::encode(first, |remaining| {
+            let item = self.outbound_rx.try_recv().ok()?;
+            if item.bytes.len() > remaining {
+                *pending = Some(item);
+                return None;
+            }
+            Some(self.record_delivery(item))
+        }))
+    }
+
+    #[allow(clippy::unused_self)]
+    fn record_delivery(&self, item: Outbound) -> Vec<u8> {
         #[cfg(feature = "metrics")]
         {
             subduction_core::metrics::outbound_queue_dwell(
@@ -169,7 +221,7 @@ impl HttpLongPollTransport {
             subduction_core::metrics::network_frame("longpoll", "sent", item.bytes.len());
         }
 
-        Ok(item.bytes)
+        item.bytes
     }
 
     /// Close the connection's channels and cancel background tasks.
@@ -264,6 +316,35 @@ impl PartialEq for HttpLongPollTransport {
 mod tests {
     use super::*;
     use subduction_core::connection::message::SyncMessage;
+
+    #[tokio::test]
+    async fn batch_limit_preserves_order_across_clones_and_legacy_polls() -> testresult::TestResult
+    {
+        let conn = HttpLongPollTransport::new(PeerId::new([1; 32]));
+        let large = vec![3; 1024 * 1024 + 1];
+        let exact = vec![1; 1024 * 1024 - 9];
+        for frame in [&exact[..], &[2], &large, &[4], &[5]] {
+            Transport::<Sendable>::send_bytes(&conn, frame).await?;
+        }
+        let (kind, body) = conn.pull_body(true).await?;
+        assert_eq!(kind, crate::batch::MEDIA_TYPE);
+        assert_eq!(body.len(), 1024 * 1024);
+        assert_eq!(crate::batch::decode(&body), Some(vec![&exact[..], &[2]]));
+        assert_eq!(
+            conn.pull_body(true).await?,
+            ("application/octet-stream", large.clone())
+        );
+        assert_eq!(conn.pull_body(false).await?.1, [4]);
+
+        // The next large frame is too big to join [5]. It must stay at
+        // the head even if the next request doesn't opt into batching.
+        Transport::<Sendable>::send_bytes(&conn, &large).await?;
+        Transport::<Sendable>::send_bytes(&conn, &[6]).await?;
+        assert_eq!(conn.pull_body(true).await?.1, [5]);
+        assert_eq!(conn.clone().pull_outbound().await?, large);
+        assert_eq!(conn.pull_body(true).await?.1, [6]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn peer_id_preserved() {

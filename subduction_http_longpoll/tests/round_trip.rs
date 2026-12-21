@@ -44,12 +44,15 @@ use subduction_core::{
     test_utils::commit_record,
     timeout::call::CallTimeout,
     timestamp::TimestampSeconds,
-    transport::message::MessageTransport,
+    transport::{Transport, message::MessageTransport},
 };
 use subduction_crypto::{entropy::Random, nonce::Nonce, signer::memory::MemorySigner};
 use subduction_http_longpoll::{
-    DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER, client::HttpLongPollClient,
-    http_client::reqwest_client::ReqwestHttpClient, server::LongPollHandler, session::SessionId,
+    DEFAULT_MAX_BODY_SIZE, SESSION_ID_HEADER,
+    client::{ConnectResult, HttpLongPollClient},
+    http_client::reqwest_client::ReqwestHttpClient,
+    server::LongPollHandler,
+    session::SessionId,
     transport::HttpLongPollTransport,
 };
 use subduction_websocket::timeout::FuturesTimerTimeout;
@@ -104,6 +107,7 @@ fn random_commit_id() -> CommitId {
 // ─── Test Server Harness ─────────────────────────────────────────────────────
 
 struct TestServer {
+    handler: LongPollHandler<MemorySigner, FuturesTimerTimeout>,
     subduction: TestSubduction,
     address: SocketAddr,
     /// Dropping the sender signals cancellation to the accept loop.
@@ -149,12 +153,14 @@ impl TestServer {
 
         let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
         let accept_subduction = subduction.clone();
+        let accept_handler = handler.clone();
 
         tokio::spawn(async move {
-            accept_loop(tcp, accept_subduction, handler, cancel_rx).await;
+            accept_loop(tcp, accept_subduction, accept_handler, cancel_rx).await;
         });
 
         Self {
+            handler,
             subduction,
             address,
             _cancel: cancel_tx,
@@ -289,6 +295,159 @@ async fn connected_client(seed: u8, server_addr: SocketAddr) -> TestSubduction {
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
+
+async fn raw_client(
+    server: &TestServer,
+    url: &str,
+) -> TestResult<(ConnectResult<Sendable>, HttpLongPollTransport)> {
+    let client = HttpLongPollClient::new(url, ReqwestHttpClient::new());
+    let connected = client
+        .connect_discover(
+            &signer(1),
+            SERVICE_NAME,
+            TimestampSeconds::now(),
+            Nonce::random(),
+        )
+        .await?;
+    let sessions = server.handler.sessions();
+    let session = sessions.get(&connected.session_id).await.expect("session");
+    Ok((connected, session.connection))
+}
+
+async fn queue_frames(conn: &HttpLongPollTransport, last: u8) -> TestResult {
+    for i in 0..=last {
+        Transport::<Sendable>::send_bytes(conn, &[i]).await?;
+    }
+    Ok(())
+}
+
+async fn check_frames(conn: &HttpLongPollTransport) -> TestResult {
+    for i in 0..=64u8 {
+        let frame =
+            tokio::time::timeout(POLL_TIMEOUT, Transport::<Sendable>::recv_bytes(conn)).await??;
+        assert_eq!(frame, [i]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_batches_only_when_advertised() -> TestResult {
+    const BATCH: &str = "application/vnd.subduction.batch.v1";
+    const SINGLE: &str = "application/octet-stream";
+    for (limit, expected) in [
+        (DEFAULT_MAX_BODY_SIZE, vec![BATCH, SINGLE]),
+        (1, vec![SINGLE; 65]),
+    ] {
+        let server = TestServer::start_with_body_limit(0, limit).await;
+        // Serve the handler directly so we can read the raw frames before
+        // Subduction consumes them and observe how many POSTs carried them.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let handler = server.handler.clone();
+        let (tx, rx) = async_channel::unbounded();
+        let service =
+            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                if req.uri().path() == "/lp/send" {
+                    tx.try_send(req.headers()["content-type"].clone()).unwrap();
+                }
+                let handler = handler.clone();
+                async move { handler.handle(req).await }
+            });
+        let http = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(tcp), service)
+                .await
+                .unwrap();
+        });
+        let (connected, conn) = raw_client(&server, &url).await?;
+
+        if limit == DEFAULT_MAX_BODY_SIZE {
+            // A valid prefix followed by a truncated frame must deliver nothing.
+            // The first frame read below should still be [0].
+            let response = reqwest::Client::new()
+                .post(format!("http://{}/lp/send", server.address))
+                .header(SESSION_ID_HEADER, connected.session_id.to_hex())
+                .header("content-type", BATCH)
+                .body(vec![0, 0, 0, 1, 42, 0])
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        queue_frames(connected.authenticated.inner(), 64).await?;
+        let task = tokio::spawn(connected.send_task);
+        check_frames(&conn).await?;
+        for kind in expected {
+            assert_eq!(rx.try_recv()?, kind);
+        }
+        assert!(rx.is_empty());
+        task.abort();
+        http.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_batch_stops_before_the_next_upload() -> TestResult {
+    let server = TestServer::start(0).await;
+    let url = format!("http://{}", server.address);
+    let (connected, _) = raw_client(&server, &url).await?;
+    server
+        .handler
+        .sessions()
+        .remove(&connected.session_id)
+        .await;
+    let conn = connected.authenticated.inner();
+    queue_frames(conn, 64).await?;
+    tokio::time::timeout(POLL_TIMEOUT, connected.send_task).await?;
+    assert!(
+        Transport::<Sendable>::send_bytes(conn, &[65])
+            .await
+            .is_err()
+    );
+    assert_eq!(conn.pull_outbound().await?, [64]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recv_batches_only_on_explicit_opt_in() -> TestResult {
+    const BATCH: &str = "application/vnd.subduction.batch.v1";
+    let server = TestServer::start(0).await;
+    let url = format!("http://{}", server.address);
+    let (connected, conn) = raw_client(&server, &url).await?;
+    let id = connected.session_id;
+
+    queue_frames(&conn, 65).await?;
+
+    let http = reqwest::Client::new();
+    let poll = |accept| {
+        http.post(format!("{url}/lp/recv"))
+            .header(SESSION_ID_HEADER, id.to_hex())
+            .header("accept", accept)
+            .send()
+    };
+    let legacy = poll("*/*, application/vnd.subduction.batch.v1;q=0").await?;
+    assert_eq!(legacy.headers()["content-type"], "application/octet-stream");
+    assert_eq!(&legacy.bytes().await?[..], &[0]);
+
+    let batch = poll(BATCH).await?;
+    assert_eq!(batch.headers()["content-type"], BATCH);
+    let expected: Vec<_> = (1..=64u8).flat_map(|i| [0, 0, 0, 1, i]).collect();
+    assert_eq!(batch.bytes().await?, expected);
+
+    let single = poll(BATCH).await?;
+    assert_eq!(single.headers()["content-type"], "application/octet-stream");
+    assert_eq!(&single.bytes().await?[..], &[65]);
+    assert_eq!(poll(BATCH).await?.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // Exercise the real poll loop with both types of response.
+    queue_frames(&conn, 64).await?;
+    let task = tokio::spawn(connected.poll_task);
+    let client = connected.authenticated.inner();
+    check_frames(client).await?;
+    task.abort();
+    Ok(())
+}
 
 #[tokio::test]
 async fn handshake_connects_peers() -> TestResult {

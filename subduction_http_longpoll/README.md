@@ -37,6 +37,18 @@ sequenceDiagram
 | `/lp/recv`       | POST   | Client long-polls for the next message |
 | `/lp/disconnect` | POST   | Clean session teardown                 |
 
+## Optional batching
+
+Clients opt in to batched poll responses by including
+`application/vnd.subduction.batch.v1` in `Accept` alongside
+`application/octet-stream`. Clients may upload batches when the handshake
+response advertises the batch media type in `X-Subduction-Send`.
+
+A batch contains up to 64 queued frames in order, each preceded by its
+four-byte big-endian byte length. The entire body is limited to 1 MiB.
+Neither side waits for more frames. Single frames retain their original
+`application/octet-stream` encoding.
+
 ## `no_std` Support
 
 This crate is `no_std` compatible when the `std` feature is disabled. It requires `alloc` for dynamic memory allocation.

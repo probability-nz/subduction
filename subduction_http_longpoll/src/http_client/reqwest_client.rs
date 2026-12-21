@@ -48,6 +48,8 @@ impl Default for ReqwestHttpClient {
 impl HttpClient<future_form::Sendable> for ReqwestHttpClient {
     type Error = ReqwestHttpError;
 
+    const PRESERVES_CONTENT_TYPE: bool = true;
+
     fn post(
         &self,
         url: &str,

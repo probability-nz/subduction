@@ -142,6 +142,7 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
                 http: http.clone(),
                 base_url: base_url.clone(),
                 session_id: None,
+                batch_uploads: false,
                 response_bytes: None,
                 _k: core::marker::PhantomData,
             };
@@ -154,9 +155,7 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
                         .session_id
                         .expect("session_id set during handshake send");
 
-                    let conn = HttpLongPollTransport::new(peer_id);
-
-                    (conn, session_id)
+                    (HttpLongPollTransport::new(peer_id), session_id)
                 },
                 signer,
                 audience,
@@ -192,7 +191,11 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
                     session_id,
                     send_conn,
                     send_cancel_rx,
-                    false,
+                    if client_handshake.batch_uploads {
+                        UploadMode::Batch
+                    } else {
+                        UploadMode::Legacy
+                    },
                 )
                 .await;
             });
@@ -240,10 +243,15 @@ impl<H> HttpLongPollClient<H> {
                     401 => None, // The dialer interprets the signed rejection.
                     _ => return None,
                 };
+                let mode = if response.supports_batch_uploads() {
+                    UploadMode::Batch
+                } else {
+                    UploadMode::Single
+                };
                 wire.push_inbound(response.body).await.ok()?;
-                id
+                id.map(|id| (id, mode))
             };
-            let Either::Right((Some(id), _)) =
+            let Either::Right((Some((id, mode)), _)) =
                 select(core::pin::pin!(cancel.recv()), core::pin::pin!(setup)).await
             else {
                 return;
@@ -264,7 +272,7 @@ impl<H> HttpLongPollClient<H> {
                     id,
                     wire.clone(),
                     cancel.clone(),
-                    true,
+                    mode,
                 );
                 pin_mut!(poll, send);
                 let _result = select(core::pin::pin!(cancel.recv()), select(poll, send)).await;
@@ -378,12 +386,18 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     cancel: async_channel::Receiver<()>,
 ) {
     let mut consecutive_failures: u32 = 0;
+    let session = session_id.to_hex();
+    let accept = if H::PRESERVES_CONTENT_TYPE {
+        format!("{}, application/octet-stream", crate::batch::MEDIA_TYPE)
+    } else {
+        String::from("application/octet-stream")
+    };
+    let headers = [
+        (SESSION_ID_HEADER, session.as_str()),
+        ("accept", accept.as_str()),
+    ];
     loop {
-        let recv_fut = http.post(
-            &url,
-            &[(SESSION_ID_HEADER, &session_id.to_hex())],
-            Vec::new(),
-        );
+        let recv_fut = http.post(&url, &headers, Vec::new());
 
         let cancel_fut = cancel.recv();
         pin_mut!(recv_fut, cancel_fut);
@@ -397,8 +411,11 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
                 Ok(resp) => match resp.status {
                     200 => {
                         consecutive_failures = 0;
-                        if conn.push_inbound(resp.body).await.is_err() {
-                            tracing::error!("inbound channel closed");
+                        let batch = resp
+                            .header("content-type")
+                            .is_some_and(crate::batch::is_batch);
+                        if let Err(error) = conn.push_body(batch, resp.body).await {
+                            tracing::error!(?error, "failed to receive long-poll body");
                             conn.close();
                             break;
                         }
@@ -452,55 +469,54 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     }
 }
 
+enum UploadMode {
+    /// Original connect API keeps sending after errors on older servers.
+    Legacy,
+    Single,
+    Batch,
+}
+
 /// Background task that drains the connection's outbound channel and sends
-/// each message via `POST /lp/send`.
+/// queued frames via `POST /lp/send`.
 async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
     url: String,
     session_id: SessionId,
     conn: HttpLongPollTransport,
     cancel: async_channel::Receiver<()>,
-    stop_on_error: bool,
+    mode: UploadMode,
 ) {
+    let session = session_id.to_hex();
     loop {
-        let outbound_fut = conn.pull_outbound();
-        let cancel_fut = cancel.recv();
-        pin_mut!(outbound_fut, cancel_fut);
-
-        match select(outbound_fut, cancel_fut).await {
-            Either::Right(_) => {
-                tracing::debug!("send loop cancelled");
-                break;
-            }
-            Either::Left((result, _)) => {
-                if let Ok(bytes) = result {
-                    match http
-                        .post(
-                            &url,
-                            &[
-                                (SESSION_ID_HEADER, &session_id.to_hex()),
-                                ("content-type", "application/octet-stream"),
-                            ],
-                            bytes,
-                        )
-                        .await
-                    {
-                        Ok(resp) if resp.status < 300 => continue,
-                        Ok(resp) => {
-                            tracing::error!(status = resp.status, "send returned error status");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "send request error");
-                        }
-                    }
-                    if stop_on_error {
-                        break;
-                    }
-                } else {
-                    tracing::debug!("outbound channel closed");
-                    break;
-                }
-            }
+        let upload = async {
+            let (kind, bytes) = conn
+                .pull_body(matches!(mode, UploadMode::Batch))
+                .await
+                .ok()?;
+            Some(
+                http.post(
+                    &url,
+                    &[(SESSION_ID_HEADER, &session), ("content-type", kind)],
+                    bytes,
+                )
+                .await,
+            )
+        };
+        // Cancellation also interrupts a pending POST and wins over buffered frames.
+        let Either::Right((Some(result), _)) =
+            select(core::pin::pin!(cancel.recv()), core::pin::pin!(upload)).await
+        else {
+            break;
+        };
+        match result {
+            Ok(resp) if (200..300).contains(&resp.status) => continue,
+            Ok(resp) => tracing::error!(status = resp.status, "send returned error status"),
+            Err(e) => tracing::error!(error = %e, "send request error"),
+        }
+        // After an ambiguous upload failure, later frames could skip a whole batch.
+        if !matches!(mode, UploadMode::Legacy) {
+            conn.close();
+            break;
         }
     }
 }
@@ -520,6 +536,7 @@ struct ClientHttpHandshake<Async: FutureForm, H: HttpClient<Async>> {
     http: H,
     base_url: String,
     session_id: Option<SessionId>,
+    batch_uploads: bool,
     response_bytes: Option<Vec<u8>>,
     _k: core::marker::PhantomData<Async>,
 }
@@ -562,6 +579,7 @@ impl<Async: FutureForm, H: HttpClient<Async>> handshake::Handshake<Async>
                 });
             }
 
+            self.batch_uploads = resp.supports_batch_uploads();
             self.response_bytes = Some(resp.body);
             Ok(())
         })
@@ -635,6 +653,50 @@ mod poll_loop_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Async::from_future(async { Err(MockHttpError) })
         }
+    }
+
+    #[tokio::test]
+    async fn close_cancels_pending_upload_and_leaves_next_frame_queued() {
+        use subduction_core::transport::Transport;
+
+        #[derive(Clone)]
+        struct Stalled;
+        impl HttpClient<Sendable> for Stalled {
+            type Error = MockHttpError;
+
+            fn post(
+                &self,
+                _: &str,
+                _: &[(&str, &str)],
+                _: Vec<u8>,
+            ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>>
+            {
+                Box::pin(core::future::pending())
+            }
+        }
+
+        let conn = HttpLongPollTransport::new(PeerId::new([3; 32]));
+        let (tx, rx) = async_channel::bounded(1);
+        conn.set_cancel_guard(tx).await;
+        let task = send_loop::<Sendable, _>(
+            Stalled,
+            String::new(),
+            SessionId::random(),
+            conn.clone(),
+            rx,
+            UploadMode::Batch,
+        );
+        pin_mut!(task);
+        Transport::<Sendable>::send_bytes(&conn, &[1])
+            .await
+            .expect("queue");
+        assert!(futures::poll!(&mut task).is_pending());
+        Transport::<Sendable>::send_bytes(&conn, &[2])
+            .await
+            .expect("queue");
+        conn.close();
+        assert!(futures::poll!(&mut task).is_ready());
+        assert_eq!(conn.pull_outbound().await.expect("queued frame"), [2]);
     }
 
     /// After `MAX_CONSECUTIVE_POLL_FAILURES` consecutive recv failures, the
