@@ -185,3 +185,14 @@ crate or npm package by hand, then add a trusted publisher for it on the
 registry: repository `inkandswitch/subduction`, workflow `publish-crates.yml`
 with environment `crates-io` for a crate, or workflow `publish-js.yml` with
 environment `npm` for an npm package.
+
+## Subduction WASM previews
+
+To share a build from a fork, push a unique `preview-subduction-js-*` tag to that fork.
+For example, `preview-subduction-js-test-1` builds the tagged commit and attaches
+`subduction.tgz` to a GitHub prerelease. This leaves npm and the latest release
+unchanged. Use a new tag for each build.
+
+Install the tarball from
+`https://github.com/OWNER/REPO/releases/download/TAG/subduction.tgz`.
+Replace `OWNER`, `REPO` and `TAG` with the fork and preview tag.
