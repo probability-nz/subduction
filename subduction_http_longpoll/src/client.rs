@@ -27,13 +27,12 @@ use alloc::{format, string::String, vec::Vec};
 use core::time::Duration;
 
 use future_form::{FutureForm, Local, Sendable, future_form};
-use futures::{
-    future::{Either, select},
-    pin_mut,
-};
+use futures::{future::select, pin_mut};
 use subduction_core::{
+    authenticated::Authenticated,
     handshake::{self, HandshakeMessage, audience::Audience},
     peer::id::PeerId,
+    spawn::Spawn,
     timestamp::TimestampSeconds,
 };
 use subduction_crypto::{nonce::Nonce, signer::Signer};
@@ -43,11 +42,11 @@ use crate::{
     transport::HttpLongPollTransport,
 };
 
-/// Result of a successful connection, containing the authenticated connection
-/// and background task futures that the caller must spawn.
+/// A successful handshake. Call [`Self::start`] to drive the connection.
+#[must_use = "call start or spawn both poll_task and send_task to drive the connection"]
 pub struct ConnectResult<Async: FutureForm> {
     /// The authenticated connection, ready for registration with Subduction.
-    pub authenticated: subduction_core::authenticated::Authenticated<HttpLongPollTransport, Async>,
+    pub authenticated: Authenticated<HttpLongPollTransport, Async>,
 
     /// The session ID assigned by the server.
     pub session_id: SessionId,
@@ -57,6 +56,21 @@ pub struct ConnectResult<Async: FutureForm> {
 
     /// Background send task. Must be spawned to drive outbound messages.
     pub send_task: Async::Future<'static, ()>,
+}
+
+impl<Async: FutureForm> ConnectResult<Async> {
+    /// Start both background tasks and return the connection and session ID.
+    /// Closing the transport or dropping its last application handle stops
+    /// both tasks. To manage the tasks yourself,
+    /// spawn [`Self::poll_task`] and [`Self::send_task`] directly.
+    pub fn start(
+        self,
+        spawner: &impl Spawn<Async>,
+    ) -> (Authenticated<HttpLongPollTransport, Async>, SessionId) {
+        spawner.spawn(self.poll_task);
+        spawner.spawn(self.send_task);
+        (self.authenticated, self.session_id)
+    }
 }
 
 impl<Async: FutureForm> core::fmt::Debug for ConnectResult<Async> {
@@ -69,8 +83,7 @@ impl<Async: FutureForm> core::fmt::Debug for ConnectResult<Async> {
 
 /// An HTTP long-poll client that connects to a Subduction server.
 ///
-/// After connecting, spawn the returned [`ConnectResult::poll_task`] and
-/// [`ConnectResult::send_task`] futures to drive the connection.
+/// After connecting, call [`ConnectResult::start`] with your runtime's spawner.
 ///
 /// # Type Parameters
 ///
@@ -137,27 +150,18 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
 
         Async::from_future(async move {
             let nonce = Nonce::random();
-
             let mut client_handshake = ClientHttpHandshake::<Async, H> {
                 http: http.clone(),
                 base_url: base_url.clone(),
                 session_id: None,
+                batch_send: false,
                 response_bytes: None,
                 _k: core::marker::PhantomData,
             };
 
-            #[allow(clippy::expect_used)]
             let (authenticated, session_id) = handshake::initiate::<Async, _, _, _, _>(
                 &mut client_handshake,
-                |handshake, peer_id| {
-                    let session_id = handshake
-                        .session_id
-                        .expect("session_id set during handshake send");
-
-                    let conn = HttpLongPollTransport::new(peer_id);
-
-                    (conn, session_id)
-                },
+                |handshake, peer_id| (HttpLongPollTransport::new(peer_id), handshake.session_id),
                 signer,
                 audience,
                 now,
@@ -166,12 +170,17 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
             .await
             .map_err(|e| ClientError::Authentication(e.to_string()))?;
 
+            let session_id = session_id.ok_or_else(|| {
+                ClientError::HandshakeDecode("missing or invalid X-Session-Id".into())
+            })?;
             let conn = authenticated.inner().clone();
 
             let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
             let send_cancel_rx = cancel_rx.clone();
 
             conn.set_cancel_guard(cancel_tx).await;
+            let authenticated =
+                authenticated.map(|client| client.with_client_lifetime(cancel_rx.clone()));
 
             let poll_url = format!("{base_url}/lp/recv");
             let poll_http = http.clone();
@@ -184,10 +193,23 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
             let send_url = format!("{base_url}/lp/send");
             let send_http = http;
             let send_conn = conn;
+            let batch_send = client_handshake.batch_send;
+            tracing::debug!(
+                upload_batching = batch_send,
+                accepts_receive_batches = H::PRESERVES_CONTENT_TYPE,
+                "long-poll handshake complete"
+            );
 
             let send_task = Async::from_future(async move {
-                send_loop::<Async, H>(send_http, send_url, session_id, send_conn, send_cancel_rx)
-                    .await;
+                send_loop::<Async, H>(
+                    send_http,
+                    send_url,
+                    session_id,
+                    send_conn,
+                    send_cancel_rx,
+                    batch_send,
+                )
+                .await;
             });
 
             Ok(ConnectResult {
@@ -280,7 +302,8 @@ const POLL_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
 /// raw bytes into the connection's inbound channel.
 ///
 /// Exits (closing the transport) when cancelled, when the server reports
-/// the session is gone (`410`), or after
+/// the session is gone (`410`) or unknown (`404`, after a server restart),
+/// or after
 /// [`MAX_CONSECUTIVE_POLL_FAILURES`] consecutive failures.
 async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
@@ -289,121 +312,102 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     conn: HttpLongPollTransport,
     cancel: async_channel::Receiver<()>,
 ) {
-    let mut consecutive_failures: u32 = 0;
-    loop {
-        let recv_fut = http.post(
-            &url,
-            &[(SESSION_ID_HEADER, &session_id.to_hex())],
-            Vec::new(),
-        );
-
-        let cancel_fut = cancel.recv();
-        pin_mut!(recv_fut, cancel_fut);
-
-        match select(recv_fut, cancel_fut).await {
-            Either::Right(_) => {
-                tracing::debug!("recv poll loop cancelled");
+    let poll = async {
+        let session = session_id.to_hex();
+        let mut failures = 0;
+        let accept = if H::PRESERVES_CONTENT_TYPE {
+            format!("{}, application/octet-stream", crate::batch::MEDIA_TYPE)
+        } else {
+            String::from("application/octet-stream")
+        };
+        let headers = [
+            (SESSION_ID_HEADER, session.as_str()),
+            ("accept", accept.as_str()),
+        ];
+        loop {
+            match http.post(&url, &headers, Vec::new()).await {
+                Ok(resp) if matches!(resp.status, 200 | 204) => {
+                    if resp.status == 200 && !deliver_response(&conn, resp).await {
+                        break;
+                    }
+                    failures = 0;
+                    continue;
+                }
+                Ok(resp) if matches!(resp.status, 404 | 410) => break,
+                Ok(resp) => tracing::error!(status = resp.status, "unexpected recv status"),
+                Err(e) => tracing::error!(error = %e, "recv request error"),
+            }
+            failures += 1;
+            if failures >= MAX_CONSECUTIVE_POLL_FAILURES {
                 break;
             }
-            Either::Left((result, _)) => match result {
-                Ok(resp) => match resp.status {
-                    200 => {
-                        consecutive_failures = 0;
-                        if conn.push_inbound(resp.body).await.is_err() {
-                            tracing::error!("inbound channel closed");
-                            conn.close();
-                            break;
-                        }
-                    }
-                    204 => {
-                        // Poll timeout — a healthy idle cycle. Re-poll.
-                        consecutive_failures = 0;
-                    }
-                    410 => {
-                        tracing::info!("session closed by server (410 Gone)");
-                        conn.close();
-                        break;
-                    }
-                    status => {
-                        tracing::error!(status = status, "unexpected recv status");
-                        consecutive_failures += 1;
-                        if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
-                            tracing::warn!(
-                                count = consecutive_failures,
-                                status = status,
-                                "long-poll recv failed repeatedly; closing connection"
-                            );
-                            conn.close();
-                            break;
-                        }
-                        futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
-                    }
-                },
-                Err(e) => {
-                    tracing::error!(error = %e, "recv request error");
-                    consecutive_failures += 1;
-                    if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
-                        tracing::warn!(
-                            count = consecutive_failures,
-                            "long-poll recv errored repeatedly; closing connection"
-                        );
-                        conn.close();
-                        break;
-                    }
-                    futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
-                }
-            },
+            futures_timer::Delay::new(POLL_FAILURE_BACKOFF).await;
+        }
+        conn.close();
+    };
+    let cancelled = cancel.recv();
+    pin_mut!(cancelled, poll);
+    let _ = select(cancelled, poll).await;
+}
+
+async fn deliver_response(
+    conn: &HttpLongPollTransport,
+    resp: crate::http_client::HttpResponse,
+) -> bool {
+    if !resp
+        .header("content-type")
+        .is_some_and(crate::batch::is_batch)
+    {
+        return conn.push_inbound(resp.body).await.is_ok();
+    }
+    let Some(frames) = crate::batch::decode(&resp.body) else {
+        tracing::error!("invalid long-poll batch");
+        return false;
+    };
+    for frame in frames {
+        if conn.push_inbound(frame.to_vec()).await.is_err() {
+            return false;
         }
     }
+    true
 }
 
 /// Background task that drains the connection's outbound channel and sends
-/// each message via `POST /lp/send`.
+/// queued frames via `POST /lp/send`.
 async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
     url: String,
     session_id: SessionId,
     conn: HttpLongPollTransport,
     cancel: async_channel::Receiver<()>,
+    batch_send: bool,
 ) {
-    loop {
-        let outbound_fut = conn.pull_outbound();
-        let cancel_fut = cancel.recv();
-        pin_mut!(outbound_fut, cancel_fut);
-
-        match select(outbound_fut, cancel_fut).await {
-            Either::Right(_) => {
-                tracing::debug!("send loop cancelled");
-                break;
+    let send = async {
+        let session = session_id.to_hex();
+        while let Ok((kind, bytes)) = conn.pull_body(batch_send).await {
+            let response = http
+                .post(
+                    &url,
+                    &[(SESSION_ID_HEADER, &session), ("content-type", kind)],
+                    bytes,
+                )
+                .await;
+            match response {
+                Ok(resp) if (200..300).contains(&resp.status) => continue,
+                Ok(resp) if matches!(resp.status, 404 | 410) => {}
+                Ok(resp) => tracing::error!(status = resp.status, "send returned error status"),
+                Err(e) => tracing::error!(error = %e, "send request error"),
             }
-            Either::Left((result, _)) => {
-                if let Ok(bytes) = result {
-                    match http
-                        .post(
-                            &url,
-                            &[
-                                (SESSION_ID_HEADER, &session_id.to_hex()),
-                                ("content-type", "application/octet-stream"),
-                            ],
-                            bytes,
-                        )
-                        .await
-                    {
-                        Ok(resp) if resp.status < 300 => {}
-                        Ok(resp) => {
-                            tracing::error!(status = resp.status, "send returned error status");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "send request error");
-                        }
-                    }
-                } else {
-                    tracing::debug!("outbound channel closed");
-                    break;
-                }
-            }
+            // The server may already have accepted some or all frames. Let
+            // the caller reconnect and resync instead of replaying the POST.
+            conn.close();
+            break;
         }
-    }
+    };
+    // Cancellation must also drop a pending POST when the poll loop closes.
+    let cancelled = cancel.recv();
+    pin_mut!(cancelled, send);
+    let _ = select(cancelled, send).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -421,6 +425,7 @@ struct ClientHttpHandshake<Async: FutureForm, H: HttpClient<Async>> {
     http: H,
     base_url: String,
     session_id: Option<SessionId>,
+    batch_send: bool,
     response_bytes: Option<Vec<u8>>,
     _k: core::marker::PhantomData<Async>,
 }
@@ -441,10 +446,6 @@ impl<Async: FutureForm, H: HttpClient<Async>> handshake::Handshake<Async>
                 .await
                 .map_err(|e| ClientError::Request(e.to_string()))?;
 
-            if let Some(sid_str) = resp.header(SESSION_ID_HEADER) {
-                self.session_id = SessionId::from_hex(sid_str);
-            }
-
             if resp.status == 401 {
                 return Err(ClientError::HandshakeRejected {
                     reason: match HandshakeMessage::try_decode(&resp.body) {
@@ -463,6 +464,10 @@ impl<Async: FutureForm, H: HttpClient<Async>> handshake::Handshake<Async>
                 });
             }
 
+            self.session_id = resp.header(SESSION_ID_HEADER).and_then(SessionId::from_hex);
+            self.batch_send = resp
+                .header(crate::SEND_BATCH_HEADER)
+                .is_some_and(crate::batch::is_batch);
             self.response_bytes = Some(resp.body);
             Ok(())
         })
@@ -507,9 +512,16 @@ mod poll_loop_tests {
         fn post(
             &self,
             _url: &str,
-            _headers: &[(&str, &str)],
+            headers: &[(&str, &str)],
             _body: Vec<u8>,
         ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+            // This legacy adapter does not promise to retain response
+            // headers, so the poll loop must never request batched frames.
+            assert!(
+                !headers
+                    .iter()
+                    .any(|(_, value)| value.contains(crate::batch::MEDIA_TYPE))
+            );
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(MockHttpError) })
         }
@@ -558,5 +570,111 @@ mod poll_loop_tests {
             recv.is_err(),
             "transport must be closed after the poll loop gives up"
         );
+    }
+
+    /// Count requests and return a fixed status or a network error.
+    #[derive(Clone)]
+    struct FixedStatusHttp {
+        status: Option<u16>,
+        calls: Arc<AtomicU32>,
+    }
+
+    impl HttpClient<Sendable> for FixedStatusHttp {
+        type Error = MockHttpError;
+
+        fn post(
+            &self,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: Vec<u8>,
+        ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let status = self.status;
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: status.ok_or(MockHttpError)?,
+                    body: Vec::new(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_upload_closes_both_directions_without_replay() -> testresult::TestResult {
+        use subduction_core::transport::Transport;
+        for status in [Some(404), Some(410), Some(413), Some(503), None] {
+            let conn = HttpLongPollTransport::new(PeerId::new([4; 32]));
+            let calls = Arc::new(AtomicU32::new(0));
+            let http = FixedStatusHttp {
+                status,
+                calls: calls.clone(),
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            conn.set_cancel_guard(tx).await;
+            // Leave another frame queued after a full batch.
+            for value in 0..65u8 {
+                Transport::<Sendable>::send_bytes(&conn, &[value]).await?;
+            }
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                send_loop::<Sendable, _>(
+                    http,
+                    "http://example.invalid/lp/send".into(),
+                    SessionId::random(),
+                    conn.clone(),
+                    rx,
+                    true,
+                ),
+            )
+            .await?;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    Transport::<Sendable>::recv_bytes(&conn)
+                )
+                .await?
+                .is_err()
+            );
+            assert!(
+                Transport::<Sendable>::send_bytes(&conn, &[3])
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    /// A session the server has ended (`410`) or no longer knows (`404`,
+    /// say after a restart) closes the transport on the first answer,
+    /// without retrying.
+    #[tokio::test]
+    async fn poll_loop_closes_at_once_when_the_session_is_gone() {
+        for status in [404, 410] {
+            let conn = HttpLongPollTransport::new(PeerId::new([4u8; 32]));
+            let calls = Arc::new(AtomicU32::new(0));
+            let http = FixedStatusHttp {
+                status: Some(status),
+                calls: calls.clone(),
+            };
+            let (_cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
+
+            poll_loop::<Sendable, FixedStatusHttp>(
+                http,
+                "http://example.invalid/lp/recv".into(),
+                SessionId::random(),
+                conn.clone(),
+                cancel_rx,
+            )
+            .await;
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{status}: no retry");
+            let recv = <HttpLongPollTransport as subduction_core::transport::Transport<
+                Sendable,
+            >>::recv_bytes(&conn)
+            .await;
+            assert!(recv.is_err(), "{status}: transport closed");
+        }
     }
 }

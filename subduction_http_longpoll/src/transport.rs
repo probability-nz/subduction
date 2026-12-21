@@ -30,6 +30,7 @@ const INBOUND_CHANNEL_CAPACITY: usize = 128;
 /// An outbound message, plus its enqueue instant under the `metrics` feature so
 /// the drain side can record queue dwell. Without the feature the timestamp
 /// field is gone — a zero-overhead newtype, and no `std::time` on wasm.
+#[derive(Debug)]
 struct Outbound {
     bytes: Vec<u8>,
     #[cfg(feature = "metrics")]
@@ -60,6 +61,10 @@ struct Inner {
     /// Raw bytes from `send_bytes()` / `call()` → picked up by `/lp/recv` handler.
     outbound_tx: async_channel::Sender<Outbound>,
 
+    // Serialize receives across handler clones. Keep a frame that would
+    // overflow the batch ahead of the channel, including for legacy polls.
+    pending: Mutex<Option<Outbound>>,
+
     /// Raw bytes from `/lp/send` handler → picked up by `recv_bytes()`.
     inbound_writer: async_channel::Sender<Vec<u8>>,
     inbound_reader: async_channel::Receiver<Vec<u8>>,
@@ -70,6 +75,17 @@ struct Inner {
     cancel_guard: Mutex<Option<async_channel::Sender<()>>>,
 }
 
+// Only application handles own this guard. The drivers also hold the inner
+// channels, so waiting for Inner to drop would keep an idle client alive.
+#[derive(Debug)]
+struct ClientLifetime(async_channel::Receiver<()>);
+
+impl Drop for ClientLifetime {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// An HTTP long-poll connection that implements [`Transport<Async>`].
 ///
 /// Created during handshake and stored in the [`SessionStore`](crate::session::SessionStore).
@@ -78,6 +94,7 @@ struct Inner {
 #[derive(Debug, Clone)]
 pub struct HttpLongPollTransport {
     inner: Arc<Inner>,
+    lifetime: Option<Arc<ClientLifetime>>,
     /// Server-facing receiver: the `/lp/recv` handler drains this.
     outbound_rx: async_channel::Receiver<Outbound>,
 }
@@ -95,12 +112,19 @@ impl HttpLongPollTransport {
                 chan_id,
                 peer_id,
                 outbound_tx,
+                pending: Mutex::new(None),
                 inbound_writer,
                 inbound_reader,
                 cancel_guard: Mutex::new(None),
             }),
+            lifetime: None,
             outbound_rx,
         }
+    }
+
+    pub(crate) fn with_client_lifetime(mut self, cancel: async_channel::Receiver<()>) -> Self {
+        self.lifetime = Some(Arc::new(ClientLifetime(cancel)));
+        self
     }
 
     /// Store the cancel-channel sender so that background poll/send tasks stay
@@ -141,8 +165,34 @@ impl HttpLongPollTransport {
     ///
     /// Returns an error if the outbound channel is closed.
     pub async fn pull_outbound(&self) -> Result<Vec<u8>, async_channel::RecvError> {
-        let item = self.outbound_rx.recv().await?;
+        self.pull_body(false).await.map(|(_, bytes)| bytes)
+    }
 
+    pub(crate) async fn pull_body(
+        &self,
+        batch: bool,
+    ) -> Result<(&'static str, Vec<u8>), async_channel::RecvError> {
+        let mut pending = self.inner.pending.lock().await;
+        let item = match pending.take() {
+            Some(item) => item,
+            None => self.outbound_rx.recv().await?,
+        };
+        let first = self.record_delivery(item);
+        if !batch {
+            return Ok(("application/octet-stream", first));
+        }
+        Ok(crate::batch::encode(first, |remaining| {
+            let item = self.outbound_rx.try_recv().ok()?;
+            if item.bytes.len() > remaining {
+                *pending = Some(item);
+                return None;
+            }
+            Some(self.record_delivery(item))
+        }))
+    }
+
+    #[allow(clippy::unused_self)]
+    fn record_delivery(&self, item: Outbound) -> Vec<u8> {
         #[cfg(feature = "metrics")]
         {
             subduction_core::metrics::outbound_queue_dwell(
@@ -153,7 +203,7 @@ impl HttpLongPollTransport {
             subduction_core::metrics::network_frame("longpoll", "sent", item.bytes.len());
         }
 
-        Ok(item.bytes)
+        item.bytes
     }
 
     /// Close the connection's channels and cancel background tasks.
@@ -220,7 +270,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
 
         Async::from_future(async move {
             let bytes = chan.recv().await.map_err(|_| {
-                tracing::error!("inbound channel closed unexpectedly");
+                tracing::debug!("long-poll inbound channel closed");
                 RecvError
             })?;
 
@@ -241,6 +291,35 @@ impl PartialEq for HttpLongPollTransport {
 mod tests {
     use super::*;
     use subduction_core::connection::message::SyncMessage;
+
+    #[tokio::test]
+    async fn batch_limit_preserves_order_across_clones_and_legacy_polls() -> testresult::TestResult
+    {
+        let conn = HttpLongPollTransport::new(PeerId::new([1; 32]));
+        let large = vec![3; 1024 * 1024 + 1];
+        let exact = vec![1; 1024 * 1024 - 9];
+        for frame in [&exact[..], &[2], &large, &[4], &[5]] {
+            Transport::<Sendable>::send_bytes(&conn, frame).await?;
+        }
+        let (kind, body) = conn.pull_body(true).await?;
+        assert_eq!(kind, crate::batch::MEDIA_TYPE);
+        assert_eq!(body.len(), 1024 * 1024);
+        assert_eq!(crate::batch::decode(&body), Some(vec![&exact[..], &[2]]));
+        assert_eq!(
+            conn.pull_body(true).await?,
+            ("application/octet-stream", large.clone())
+        );
+        assert_eq!(conn.pull_body(false).await?.1, [4]);
+
+        // The next large frame is too big to join [5]. It must stay at
+        // the head even if the next request doesn't opt into batching.
+        Transport::<Sendable>::send_bytes(&conn, &large).await?;
+        Transport::<Sendable>::send_bytes(&conn, &[6]).await?;
+        assert_eq!(conn.pull_body(true).await?.1, [5]);
+        assert_eq!(conn.clone().pull_outbound().await?, large);
+        assert_eq!(conn.pull_body(true).await?.1, [6]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn peer_id_preserved() {

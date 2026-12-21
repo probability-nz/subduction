@@ -68,6 +68,7 @@ features = [
   "Request",
   "RequestInit",
   "RequestMode",
+  "RequestRedirect",
   "Response",
   "ServiceWorkerGlobalScope",
   "SubtleCrypto",

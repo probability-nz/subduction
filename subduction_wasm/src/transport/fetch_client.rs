@@ -72,6 +72,7 @@ impl Default for FetchHttpClient {
 
 impl HttpClient<future_form::Local> for FetchHttpClient {
     type Error = FetchHttpError;
+    const PRESERVES_CONTENT_TYPE: bool = true;
 
     fn post(
         &self,
@@ -90,9 +91,9 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
         async move {
             let controller = web_sys::AbortController::new()
                 .map_err(|e| FetchHttpError::RequestInit(format!("{e:?}")))?;
-            let cancel = AbortFetch(controller);
             let opts = web_sys::RequestInit::new();
-            opts.set_signal(Some(&cancel.0.signal()));
+            opts.set_signal(Some(&controller.signal()));
+            opts.set_redirect(web_sys::RequestRedirect::Error);
             opts.set_method("POST");
             opts.set_mode(web_sys::RequestMode::Cors);
 
@@ -117,7 +118,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
             let promise = fetch_global(&request)
                 .map_err(|e| FetchHttpError::FetchDispatch(format!("{e:?}")))?;
 
-            let resp_value = wasm_bindgen_futures::JsFuture::from(promise)
+            let resp_value = await_fetch(&controller, promise)
                 .await
                 .map_err(|e| FetchHttpError::FetchRejected(format!("{e:?}")))?;
 
@@ -133,7 +134,11 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
 
             // Extract specific headers we care about (Headers iterator not
             // available in all environments, so we look up known keys).
-            for key in &[subduction_http_longpoll::SESSION_ID_HEADER, "content-type"] {
+            for key in &[
+                subduction_http_longpoll::SESSION_ID_HEADER,
+                subduction_http_longpoll::SEND_BATCH_HEADER,
+                "content-type",
+            ] {
                 if let Ok(Some(value)) = resp_headers.get(key) {
                     header_pairs.push((key.to_lowercase(), value));
                 }
@@ -144,7 +149,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
                 .array_buffer()
                 .map_err(|e| FetchHttpError::BodyInit(format!("{e:?}")))?;
 
-            let body_value = wasm_bindgen_futures::JsFuture::from(body_promise)
+            let body_value = await_fetch(&controller, body_promise)
                 .await
                 .map_err(|e| FetchHttpError::BodyRead(format!("{e:?}")))?;
 
@@ -161,12 +166,25 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
     }
 }
 
-// Dropping a Rust HTTP future must cancel its browser request too.
-struct AbortFetch(web_sys::AbortController);
-impl Drop for AbortFetch {
-    fn drop(&mut self) {
-        self.0.abort();
+// Only dropping a pending fetch or body read should abort the request.
+// A resolved or rejected promise has already settled.
+async fn await_fetch(
+    controller: &web_sys::AbortController,
+    promise: js_sys::Promise,
+) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    struct AbortFetch<'a>(Option<&'a web_sys::AbortController>);
+    impl Drop for AbortFetch<'_> {
+        fn drop(&mut self) {
+            if let Some(controller) = self.0 {
+                controller.abort();
+            }
+        }
     }
+
+    let mut cancel = AbortFetch(Some(controller));
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+    cancel.0 = None;
+    result
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]

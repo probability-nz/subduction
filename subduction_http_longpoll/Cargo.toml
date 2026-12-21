@@ -19,7 +19,7 @@ async-lock = { workspace = true }
 blake3 = { workspace = true }
 futures = { workspace = true }
 future_form = { workspace = true }
-futures-timer = { workspace = true }
+futures-timer = { workspace = true, features = ["wasm-bindgen"] }
 futures-util = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }

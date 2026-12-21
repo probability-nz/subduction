@@ -9,7 +9,6 @@ use subduction_core::{
     authenticated::Authenticated,
     clock::Clock,
     peer::id::PeerId,
-    spawn::Spawn,
     timeout::{TimedOut, Timeout},
     timestamp::TimestampSeconds,
     transport::Transport,
@@ -173,6 +172,7 @@ impl WasmHttpLongPoll {
 fn make_client(url: &str) -> HttpLongPollClient<FetchHttpClient> {
     HttpLongPollClient::new(url, FetchHttpClient::new())
 }
+
 fn host_from_url(url: &str) -> String {
     let without_scheme = url.find("://").map_or(url, |i| &url[i + 3..]);
     without_scheme
@@ -194,9 +194,7 @@ pub(crate) async fn connect_authenticated(
         .connect(signer, *peer, js_now())
         .await
         .map_err(|e| LongPollTransportError::Connection(e.to_string()))?;
-    spawner.spawn(result.poll_task);
-    spawner.spawn(result.send_task);
-    Ok((result.authenticated, result.session_id))
+    Ok(result.start(spawner))
 }
 pub(crate) async fn connect_discover_authenticated(
     url: &str,
@@ -209,9 +207,7 @@ pub(crate) async fn connect_discover_authenticated(
         .connect_discover(signer, &service, js_now())
         .await
         .map_err(|e| LongPollTransportError::Connection(e.to_string()))?;
-    spawner.spawn(result.poll_task);
-    spawner.spawn(result.send_task);
-    Ok((result.authenticated, result.session_id))
+    Ok(result.start(spawner))
 }
 /// Failure while connecting or authenticating a long-poll session.
 #[derive(Debug, Error)]
