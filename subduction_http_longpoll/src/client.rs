@@ -186,8 +186,15 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
             let send_conn = conn;
 
             let send_task = Async::from_future(async move {
-                send_loop::<Async, H>(send_http, send_url, session_id, send_conn, send_cancel_rx)
-                    .await;
+                send_loop::<Async, H>(
+                    send_http,
+                    send_url,
+                    session_id,
+                    send_conn,
+                    send_cancel_rx,
+                    false,
+                )
+                .await;
             });
 
             Ok(ConnectResult {
@@ -201,6 +208,82 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
 }
 
 impl<H> HttpLongPollClient<H> {
+    /// Open a transport for a local dialer that performs its own authentication.
+    /// Drive the returned future until the transport disconnects. The dialer's
+    /// first frame is the challenge, and its first reply is the HTTP response.
+    pub fn open_transport(self) -> (HttpLongPollTransport, impl Future<Output = ()>)
+    where
+        H: HttpClient<Local> + 'static,
+    {
+        let conn = HttpLongPollTransport::with_peer(None);
+        let (tx, cancel) = async_channel::bounded(1);
+        // Guard the driver before constructing the future so dropping it
+        // closes the queues even if the executor never polls it.
+        let driver = scopeguard::guard(conn.clone(), |wire| wire.close());
+        let conn = conn.with_client_cancel(tx);
+        let task = async move {
+            let wire = &*driver;
+            let base = self.base_url;
+            let http = self.http;
+            let setup = async {
+                let challenge = wire.pull_outbound().await.ok()?;
+                let response = http
+                    .post(
+                        &format!("{base}/lp/handshake"),
+                        &[("content-type", "application/octet-stream")],
+                        challenge,
+                    )
+                    .await
+                    .ok()?;
+                let id = match response.status {
+                    200 => Some(SessionId::from_hex(response.header(SESSION_ID_HEADER)?)?),
+                    401 => None, // The dialer interprets the signed rejection.
+                    _ => return None,
+                };
+                wire.push_inbound(response.body).await.ok()?;
+                id
+            };
+            let Either::Right((Some(id), _)) =
+                select(core::pin::pin!(cancel.recv()), core::pin::pin!(setup)).await
+            else {
+                return;
+            };
+            // Stop both directions together. A failed POST may already have
+            // delivered its frame, so let the dialer reconnect instead of retrying.
+            {
+                let poll = poll_loop::<Local, H>(
+                    http.clone(),
+                    format!("{base}/lp/recv"),
+                    id,
+                    wire.clone(),
+                    cancel.clone(),
+                );
+                let send = send_loop::<Local, H>(
+                    http.clone(),
+                    format!("{base}/lp/send"),
+                    id,
+                    wire.clone(),
+                    cancel.clone(),
+                    true,
+                );
+                pin_mut!(poll, send);
+                let _result = select(core::pin::pin!(cancel.recv()), select(poll, send)).await;
+            }
+            wire.close();
+            let disconnect = http.post(
+                &format!("{base}/lp/disconnect"),
+                &[(SESSION_ID_HEADER, &id.to_hex())],
+                Vec::new(),
+            );
+            let _result = select(
+                disconnect,
+                futures_timer::Delay::new(Duration::from_secs(1)),
+            )
+            .await;
+        };
+        (conn, task)
+    }
+
     /// Connect to the server with a known peer ID.
     ///
     /// The [`FutureForm`] variant `Async` is inferred from the HTTP client `H`:
@@ -377,6 +460,7 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
     session_id: SessionId,
     conn: HttpLongPollTransport,
     cancel: async_channel::Receiver<()>,
+    stop_on_error: bool,
 ) {
     loop {
         let outbound_fut = conn.pull_outbound();
@@ -401,13 +485,16 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
                         )
                         .await
                     {
-                        Ok(resp) if resp.status < 300 => {}
+                        Ok(resp) if resp.status < 300 => continue,
                         Ok(resp) => {
                             tracing::error!(status = resp.status, "send returned error status");
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "send request error");
                         }
+                    }
+                    if stop_on_error {
+                        break;
                     }
                 } else {
                     tracing::debug!("outbound channel closed");
@@ -505,7 +592,7 @@ mod poll_loop_tests {
     use crate::{http_client::HttpResponse, session::SessionId, transport::HttpLongPollTransport};
 
     /// An `HttpClient` whose `POST /lp/recv` always fails, counting calls.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct AlwaysFailHttp {
         calls: Arc<AtomicU32>,
     }
@@ -514,7 +601,29 @@ mod poll_loop_tests {
     #[error("mock http failure")]
     struct MockHttpError;
 
-    impl HttpClient<Sendable> for AlwaysFailHttp {
+    #[tokio::test]
+    async fn managed_driver_stops_when_the_last_handle_is_dropped() {
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport();
+        let last = wire.clone();
+        pin_mut!(driver);
+        drop(wire);
+        assert!(futures::poll!(&mut driver).is_pending());
+        drop(last);
+        assert!(futures::poll!(&mut driver).is_ready());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unstarted_driver_closes_the_wire() {
+        use subduction_core::transport::Transport;
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport();
+        drop(driver);
+        assert!(Transport::<Local>::send_bytes(&wire, &[1]).await.is_err());
+    }
+
+    #[future_form(Sendable, Local)]
+    impl<Async: FutureForm> HttpClient<Async> for AlwaysFailHttp {
         type Error = MockHttpError;
 
         fn post(
@@ -522,9 +631,9 @@ mod poll_loop_tests {
             _url: &str,
             _headers: &[(&str, &str)],
             _body: Vec<u8>,
-        ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+        ) -> Async::Future<'_, Result<HttpResponse, Self::Error>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(MockHttpError) })
+            Async::from_future(async { Err(MockHttpError) })
         }
     }
 

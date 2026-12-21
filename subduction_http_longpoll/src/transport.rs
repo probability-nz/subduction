@@ -59,7 +59,7 @@ impl Outbound {
 #[derive(Debug)]
 struct Inner {
     chan_id: u64,
-    peer_id: PeerId,
+    peer_id: Option<PeerId>,
 
     /// Raw bytes from `send_bytes()` / `call()` → picked up by `/lp/recv` handler.
     outbound_tx: async_channel::Sender<Outbound>,
@@ -82,6 +82,8 @@ struct Inner {
 #[derive(Debug, Clone)]
 pub struct HttpLongPollTransport {
     inner: Arc<Inner>,
+    // Only application handles own senders. Dropping the last one wakes the driver.
+    client_cancel: Option<async_channel::Sender<()>>,
     /// Server-facing receiver: the `/lp/recv` handler drains this.
     outbound_rx: async_channel::Receiver<Outbound>,
 }
@@ -90,6 +92,10 @@ impl HttpLongPollTransport {
     /// Create a new HTTP long-poll connection for the given peer.
     #[must_use]
     pub fn new(peer_id: PeerId) -> Self {
+        Self::with_peer(Some(peer_id))
+    }
+
+    pub(crate) fn with_peer(peer_id: Option<PeerId>) -> Self {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
         let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
@@ -103,8 +109,14 @@ impl HttpLongPollTransport {
                 inbound_reader,
                 cancel_guard: Mutex::new(None),
             }),
+            client_cancel: None,
             outbound_rx,
         }
+    }
+
+    pub(crate) fn with_client_cancel(mut self, cancel: async_channel::Sender<()>) -> Self {
+        self.client_cancel = Some(cancel);
+        self
     }
 
     /// Store the cancel-channel sender so that background poll/send tasks stay
@@ -166,6 +178,13 @@ impl HttpLongPollTransport {
         self.inner.outbound_tx.close();
         self.outbound_rx.close();
         self.inner.inbound_reader.close();
+        // Closing a channel leaves queued frames readable. Discard them on
+        // explicit client shutdown, but let a driver deliver its final rejection.
+        if let Some(cancel) = &self.client_cancel {
+            cancel.close();
+            while self.inner.inbound_reader.try_recv().is_ok() {}
+            while self.outbound_rx.try_recv().is_ok() {}
+        }
         // Clear the cancel guard synchronously (try_lock avoids blocking close).
         if let Some(mut guard) = self.inner.cancel_guard.try_lock() {
             *guard = None;
@@ -180,7 +199,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
     type DisconnectionError = DisconnectionError;
 
     fn disconnect(&self) -> Async::Future<'_, Result<(), Self::DisconnectionError>> {
-        tracing::info!(peer_id = %self.inner.peer_id, "HttpLongPoll::disconnect");
+        tracing::info!(peer_id = ?self.inner.peer_id, "HttpLongPoll::disconnect");
         let conn = self.clone();
         Async::from_future(async move {
             conn.close();
@@ -191,7 +210,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
     fn send_bytes(&self, bytes: &[u8]) -> Async::Future<'_, Result<(), Self::SendError>> {
         tracing::debug!(
             bytes = bytes.len(),
-            peer = %self.inner.peer_id,
+            peer = ?self.inner.peer_id,
             "http-lp: sending outbound bytes"
         );
 
@@ -218,13 +237,13 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
         let chan = self.inner.inbound_reader.clone();
         tracing::debug!(
             chan_id = self.inner.chan_id,
-            peer = %self.inner.peer_id,
+            peer = ?self.inner.peer_id,
             "waiting on recv"
         );
 
         Async::from_future(async move {
             let bytes = chan.recv().await.map_err(|_| {
-                tracing::error!("inbound channel closed unexpectedly");
+                tracing::debug!("inbound channel closed");
                 RecvError
             })?;
 
@@ -251,7 +270,7 @@ mod tests {
         let peer_id = PeerId::new([1u8; 32]);
         let conn = HttpLongPollTransport::new(peer_id);
 
-        assert_eq!(conn.inner.peer_id, peer_id);
+        assert_eq!(conn.inner.peer_id, Some(peer_id));
     }
 
     #[tokio::test]
