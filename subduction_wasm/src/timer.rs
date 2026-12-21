@@ -15,11 +15,3 @@ extern "C" {
     #[wasm_bindgen(js_name = clearTimeout)]
     pub fn clear_timeout(id: &JsValue);
 }
-
-/// Cancel a scheduled callback on completion or cancellation.
-pub(crate) struct ClearTimer(pub(crate) JsValue);
-impl Drop for ClearTimer {
-    fn drop(&mut self) {
-        clear_timeout(&self.0);
-    }
-}

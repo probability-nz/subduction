@@ -237,9 +237,10 @@ impl<H> HttpLongPollClient<H> {
         let conn = HttpLongPollTransport::with_peer(None);
         let (tx, cancel) = async_channel::bounded(1);
         conn.set_cancel_guard(tx).await;
-        let wire = conn.clone();
+        let driver = scopeguard::guard(conn.clone(), |wire| wire.close());
         let conn = conn.with_client_lifetime(cancel.clone());
         let task = async move {
+            let wire = &*driver;
             let setup = async {
                 let challenge = wire.pull_outbound().await.ok()?;
                 let response =
@@ -259,7 +260,6 @@ impl<H> HttpLongPollClient<H> {
             let futures::future::Either::Right((Some((id, batch)), _)) =
                 select(core::pin::pin!(cancel.recv()), core::pin::pin!(setup)).await
             else {
-                wire.close();
                 return;
             };
             let base = self.base_url;
@@ -581,7 +581,7 @@ mod poll_loop_tests {
     use crate::{http_client::HttpResponse, session::SessionId, transport::HttpLongPollTransport};
 
     /// An `HttpClient` whose `POST /lp/recv` always fails, counting calls.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct AlwaysFailHttp {
         calls: Arc<AtomicU32>,
     }
@@ -590,7 +590,29 @@ mod poll_loop_tests {
     #[error("mock http failure")]
     struct MockHttpError;
 
-    impl HttpClient<Sendable> for AlwaysFailHttp {
+    #[tokio::test]
+    async fn managed_driver_stops_when_the_last_handle_is_dropped() {
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport().await;
+        let last = wire.clone();
+        pin_mut!(driver);
+        drop(wire);
+        assert!(futures::poll!(&mut driver).is_pending());
+        drop(last);
+        assert!(futures::poll!(&mut driver).is_ready());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unstarted_driver_closes_the_wire() {
+        use subduction_core::transport::Transport;
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport().await;
+        drop(driver);
+        assert!(Transport::<Local>::send_bytes(&wire, &[1]).await.is_err());
+    }
+
+    #[future_form(Sendable, Local)]
+    impl<Async: FutureForm> HttpClient<Async> for AlwaysFailHttp {
         type Error = MockHttpError;
 
         fn post(
@@ -598,7 +620,7 @@ mod poll_loop_tests {
             _url: &str,
             headers: &[(&str, &str)],
             _body: Vec<u8>,
-        ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+        ) -> Async::Future<'_, Result<HttpResponse, Self::Error>> {
             // This legacy adapter does not promise to retain response
             // headers, so the poll loop must never request batched frames.
             assert!(
@@ -607,7 +629,7 @@ mod poll_loop_tests {
                     .any(|(_, value)| value.contains(crate::batch::MEDIA_TYPE))
             );
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(MockHttpError) })
+            Async::from_future(async { Err(MockHttpError) })
         }
     }
 

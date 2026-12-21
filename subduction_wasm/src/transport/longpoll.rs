@@ -39,7 +39,7 @@ impl Timeout<Local> for JsTimeout {
             let delay = js_sys::Promise::new(&mut |resolve, _| {
                 timer_id = timer::set_timeout(&resolve, ms);
             });
-            let _timer = timer::ClearTimer(timer_id);
+            scopeguard::defer! { timer::clear_timeout(&timer_id) }
             let delay_fut = JsFuture::from(delay);
             pin_mut!(fut, delay_fut);
             match select(fut, delay_fut).await {
@@ -166,15 +166,6 @@ fn make_client(url: &str) -> HttpLongPollClient<FetchHttpClient> {
     HttpLongPollClient::new(url, FetchHttpClient::new())
 }
 
-// Keep cancellation independent of pending reads and writes. Those borrow
-// the driver until completion, even when JS has dropped the transport.
-struct CloseOnDrop(HttpLongPollTransport);
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
-
 // The task ends after both fetch loops stop and the bounded disconnect
 // request finishes. Share that completion with all callers and observers.
 #[wasm_bindgen(inline_js = r#"
@@ -184,8 +175,7 @@ function notify(ref) { ref.deref()?.(); }
 export function managedLongPoll(driver, done, close) {
     let finish;
     const stopped = new Promise(resolve => { finish = resolve; });
-    if (typeof WeakRef === "function") done.then(notify.bind(null, new WeakRef(finish)));
-    else done.then(finish);
+    done.then(notify.bind(null, new WeakRef(finish)));
     return {
         sendBytes(bytes) { return driver.sendBytes(bytes); },
         recvBytes() { return driver.recvBytes(); },
@@ -197,19 +187,19 @@ export function managedLongPoll(driver, done, close) {
 }
 "#)]
 extern "C" {
-    #[wasm_bindgen(js_name = managedLongPoll)]
+    #[wasm_bindgen(catch, js_name = managedLongPoll)]
     fn managed_long_poll(
         driver: JsValue,
         done: js_sys::Promise,
         close: JsValue,
-    ) -> super::JsTransport;
+    ) -> Result<super::JsTransport, JsValue>;
 }
 
 /// Create a fresh transport for each `Subduction.dial` attempt.
 /// Pass the server base URL without the `/lp` suffix. The dialer owns authentication.
 ///
 /// # Errors
-/// Rejects non-HTTP URLs, credentials, queries and fragments.
+/// Rejects non-HTTP URLs, credentials, queries, fragments and hosts without `WeakRef`.
 #[wasm_bindgen(js_name = openLongPollTransport)]
 pub async fn open_long_poll_transport(address: String) -> Result<super::JsTransport, JsValue> {
     let url = web_sys::Url::new(&address)?;
@@ -228,13 +218,15 @@ pub async fn open_long_poll_transport(address: String) -> Result<super::JsTransp
         task.await;
         Ok(JsValue::UNDEFINED)
     });
-    let guard = CloseOnDrop(wire.clone());
-    let close = Closure::<dyn Fn()>::new(move || guard.0.close());
-    Ok(managed_long_poll(
-        WasmHttpLongPoll::new(wire).into(),
+    // Pending reads borrow the driver, so keep the JS close handle independent.
+    let guard = scopeguard::guard(wire.clone(), |wire| wire.close());
+    let close = Closure::<dyn Fn()>::new(move || guard.close());
+    managed_long_poll(
+        WasmHttpLongPoll::new(wire.clone()).into(),
         done,
         close.into_js_value(),
-    ))
+    )
+    .inspect_err(|_| wire.close())
 }
 
 fn host_from_url(url: &str) -> String {

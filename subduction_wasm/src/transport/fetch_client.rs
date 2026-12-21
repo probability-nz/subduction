@@ -97,10 +97,8 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
                 .unwrap_or(i32::MAX);
             let abort = controller.clone();
             let callback = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || abort.abort());
-            let _timer = crate::timer::ClearTimer(crate::timer::set_timeout(
-                callback.as_ref().unchecked_ref(),
-                timeout,
-            ));
+            let timer = crate::timer::set_timeout(callback.as_ref().unchecked_ref(), timeout);
+            scopeguard::defer! { crate::timer::clear_timeout(&timer) }
             let opts = web_sys::RequestInit::new();
             opts.set_signal(Some(&controller.signal()));
             opts.set_redirect(web_sys::RequestRedirect::Error);
@@ -182,18 +180,9 @@ async fn await_fetch(
     controller: &web_sys::AbortController,
     promise: js_sys::Promise,
 ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
-    struct AbortFetch<'a>(Option<&'a web_sys::AbortController>);
-    impl Drop for AbortFetch<'_> {
-        fn drop(&mut self) {
-            if let Some(controller) = self.0 {
-                controller.abort();
-            }
-        }
-    }
-
-    let mut cancel = AbortFetch(Some(controller));
+    let cancel = scopeguard::guard(controller, web_sys::AbortController::abort);
     let result = wasm_bindgen_futures::JsFuture::from(promise).await;
-    cancel.0 = None;
+    scopeguard::ScopeGuard::into_inner(cancel);
     result
 }
 
