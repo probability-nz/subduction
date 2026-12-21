@@ -90,9 +90,17 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
         async move {
             let controller = web_sys::AbortController::new()
                 .map_err(|e| FetchHttpError::RequestInit(format!("{e:?}")))?;
-            let cancel = AbortFetch(controller);
+            // Allow a full server poll plus another interval for network delay.
+            // One timer covers both the response headers and the body read.
+            let timeout = i32::try_from(subduction_http_longpoll::DEFAULT_POLL_TIMEOUT_SECS * 2000)
+                .unwrap_or(i32::MAX);
+            let abort = controller.clone();
+            let callback = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || abort.abort());
+            let timer = crate::timer::set_timeout(callback.as_ref().unchecked_ref(), timeout);
+            scopeguard::defer! { crate::timer::clear_timeout(&timer) }
             let opts = web_sys::RequestInit::new();
-            opts.set_signal(Some(&cancel.0.signal()));
+            opts.set_signal(Some(&controller.signal()));
+            opts.set_redirect(web_sys::RequestRedirect::Error);
             opts.set_method("POST");
             opts.set_mode(web_sys::RequestMode::Cors);
 
@@ -117,7 +125,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
             let promise = fetch_global(&request)
                 .map_err(|e| FetchHttpError::FetchDispatch(format!("{e:?}")))?;
 
-            let resp_value = wasm_bindgen_futures::JsFuture::from(promise)
+            let resp_value = await_fetch(&controller, promise)
                 .await
                 .map_err(|e| FetchHttpError::FetchRejected(format!("{e:?}")))?;
 
@@ -144,7 +152,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
                 .array_buffer()
                 .map_err(|e| FetchHttpError::BodyInit(format!("{e:?}")))?;
 
-            let body_value = wasm_bindgen_futures::JsFuture::from(body_promise)
+            let body_value = await_fetch(&controller, body_promise)
                 .await
                 .map_err(|e| FetchHttpError::BodyRead(format!("{e:?}")))?;
 
@@ -161,12 +169,16 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
     }
 }
 
-// Dropping a Rust HTTP future must cancel its browser request too.
-struct AbortFetch(web_sys::AbortController);
-impl Drop for AbortFetch {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+// Only dropping a pending fetch or body read should abort the request.
+// A resolved or rejected promise has already settled.
+async fn await_fetch(
+    controller: &web_sys::AbortController,
+    promise: js_sys::Promise,
+) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    let cancel = scopeguard::guard(controller, web_sys::AbortController::abort);
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+    scopeguard::ScopeGuard::into_inner(cancel);
+    result
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]

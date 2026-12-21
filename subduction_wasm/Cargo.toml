@@ -29,6 +29,7 @@ getrandom = { workspace = true, features = ["js"] }
 js-sys = { workspace = true }
 keyhive_crypto = { workspace = true }
 nonempty = { workspace = true }
+scopeguard = { workspace = true }
 sedimentree_core = { workspace = true }
 sedimentree_wasm = { workspace = true }
 subduction_core = { workspace = true, features = ["getrandom"] }
@@ -68,6 +69,7 @@ features = [
   "Request",
   "RequestInit",
   "RequestMode",
+  "RequestRedirect",
   "Response",
   "ServiceWorkerGlobalScope",
   "SubtleCrypto",
