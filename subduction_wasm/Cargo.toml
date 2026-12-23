@@ -24,6 +24,7 @@ dupe = "0.9"
 ed25519-dalek = { workspace = true }
 futures = { workspace = true }
 future_form = { workspace = true }
+futures-timer = { workspace = true, features = ["wasm-bindgen"] }
 futures-util = { workspace = true }
 getrandom = { workspace = true, features = ["js"] }
 js-sys = { workspace = true }

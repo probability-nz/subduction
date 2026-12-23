@@ -1,6 +1,6 @@
 //! Long-poll transport driver and Rust-only authenticated connection helpers.
 use super::fetch_client::FetchHttpClient;
-use crate::{signer::JsSigner, timer, transport::OnDisconnect};
+use crate::{signer::JsSigner, transport::OnDisconnect};
 use alloc::string::{String, ToString};
 use core::time::Duration;
 use future_form::Local;
@@ -20,7 +20,6 @@ use subduction_http_longpoll::{
 };
 use thiserror::Error;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
 
 /// Timeout backed by the host's setTimeout, also usable outside browsers.
 #[derive(Debug, Clone, Copy)]
@@ -31,20 +30,13 @@ impl Timeout<Local> for JsTimeout {
         dur: Duration,
         fut: futures::future::LocalBoxFuture<'a, T>,
     ) -> futures::future::LocalBoxFuture<'a, Result<T, TimedOut>> {
-        use futures::{
-            future::{Either, select},
-            pin_mut,
-        };
+        use futures::future::{Either, select};
+
         async move {
-            let ms = i32::try_from(dur.as_millis()).unwrap_or(i32::MAX);
-            let mut timer_id = JsValue::UNDEFINED;
-            let delay = js_sys::Promise::new(&mut |resolve, _| {
-                timer_id = timer::set_timeout(&resolve, ms);
-            });
-            let _timer = ClearTimer(timer_id);
-            let delay_fut = JsFuture::from(delay);
-            pin_mut!(fut, delay_fut);
-            match select(fut, delay_fut).await {
+            // Dropping Delay clears the timer and frees its callback. A JS
+            // promise left pending by clearTimeout would retain its handlers.
+            let delay = futures_timer::Delay::new(dur.min(Duration::from_millis(i32::MAX as u64)));
+            match select(fut, delay).await {
                 Either::Left((val, _)) => Ok(val),
                 Either::Right(_) => Err(TimedOut),
             }
@@ -89,13 +81,6 @@ impl Clock<Local> for JsTimeout {
                 .await;
         }
         .boxed_local()
-    }
-}
-
-struct ClearTimer(JsValue);
-impl Drop for ClearTimer {
-    fn drop(&mut self) {
-        timer::clear_timeout(&self.0);
     }
 }
 
