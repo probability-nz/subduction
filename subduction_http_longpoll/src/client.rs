@@ -167,30 +167,55 @@ impl<Async: FutureForm, Sign: Signer<Async>, H: HttpClient<Async> + 'static> Con
             .await
             .map_err(|e| ClientError::Authentication(e.to_string()))?;
 
-            let poll_task = Async::from_future(poll_loop::<Async, H>(
-                http.clone(),
-                format!("{base_url}/lp/recv"),
-                session_id,
-                authenticated.inner().driver(),
-            ));
-            let send_task = Async::from_future(send_loop::<Async, H>(
+            let (poll, send) = session_tasks::<Async, _>(
                 http,
-                format!("{base_url}/lp/send"),
+                &base_url,
                 session_id,
                 authenticated.inner().driver(),
-            ));
-
+            );
             Ok(ConnectResult {
                 authenticated,
                 session_id,
-                poll_task,
-                send_task,
+                poll_task: Async::from_future(poll),
+                send_task: Async::from_future(send),
             })
         })
     }
 }
 
 impl<H> HttpLongPollClient<H> {
+    /// Open a transport for a local dialer that performs its own authentication.
+    /// Drive the returned future until the transport disconnects. The dialer's
+    /// first frame is the challenge, and its first reply is the HTTP response.
+    pub fn open_transport(self) -> (HttpLongPollTransport, impl Future<Output = ()>)
+    where
+        H: HttpClient<Local> + 'static,
+    {
+        let conn = HttpLongPollTransport::with_peer(None);
+        // Dropping the future must close the wire even before its first poll.
+        let driver = scopeguard::guard(conn.driver(), |driver| driver.close());
+        let task = async move {
+            let Self { base_url, http } = self;
+            let setup = dialer_handshake(&http, &base_url, &driver);
+            let Some(id) = driver.while_open(setup).await.flatten() else {
+                return;
+            };
+            // Either loop closing the transport wakes the other one.
+            let (poll, send) =
+                session_tasks::<Local, _>(http.clone(), &base_url, id, driver.clone());
+            futures::future::join(poll, send).await;
+
+            let disconnect = http.post(
+                &format!("{base_url}/lp/disconnect"),
+                &[(SESSION_ID_HEADER, &id.to_hex())],
+                Vec::new(),
+            );
+            futures::future::select(disconnect, futures_timer::Delay::new(DISCONNECT_TIMEOUT))
+                .await;
+        };
+        (conn, task)
+    }
+
     /// Connect to the server with a known peer ID.
     ///
     /// The [`FutureForm`] variant `Async` is inferred from the HTTP client `H`:
@@ -270,12 +295,60 @@ const MAX_CONSECUTIVE_POLL_FAILURES: u32 = 5;
 /// Backoff between failed poll attempts.
 const POLL_FAILURE_BACKOFF: Duration = Duration::from_secs(1);
 
+// Disconnect is best effort. Limit cleanup to one poll backoff interval
+// so a missing server does not delay the dialer's next attempt.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+// HTTP POST and session ID lookup adapted from ClientHttpHandshake::send below.
+async fn dialer_handshake<H: HttpClient<Local>>(
+    http: &H,
+    base_url: &str,
+    wire: &Driver,
+) -> Option<SessionId> {
+    let challenge = wire.pull_outbound().await.ok()?;
+    let response = http
+        .post(
+            &format!("{base_url}/lp/handshake"),
+            &[("content-type", "application/octet-stream")],
+            challenge,
+        )
+        .await
+        .ok()?;
+    let id = match response.status {
+        200 => Some(SessionId::from_hex(response.header(SESSION_ID_HEADER)?)?),
+        401 => None, // Pass the rejection to the dialer without starting a session.
+        _ => return None,
+    };
+    wire.push_inbound(response.body).await.ok()?;
+    id
+}
+
+fn session_tasks<A: FutureForm, H: HttpClient<A>>(
+    http: H,
+    base_url: &str,
+    id: SessionId,
+    driver: Arc<Driver>,
+) -> (
+    impl Future<Output = ()> + use<A, H>,
+    impl Future<Output = ()> + use<A, H>,
+) {
+    (
+        poll_loop::<A, H>(
+            http.clone(),
+            format!("{base_url}/lp/recv"),
+            id,
+            driver.clone(),
+        ),
+        send_loop::<A, H>(http, format!("{base_url}/lp/send"), id, driver),
+    )
+}
+
 /// Background task that continuously polls `POST /lp/recv` and pushes
 /// raw bytes into the connection's inbound channel.
 ///
 /// Exits (closing the transport) when cancelled, when the server reports
 /// the session is gone (`410`) or unknown (`404`, after a server restart),
-/// or after
+/// on a managed dialer's HTTP transport error, or after
 /// [`MAX_CONSECUTIVE_POLL_FAILURES`] consecutive failures.
 async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
     http: H,
@@ -321,7 +394,14 @@ async fn poll_loop<Async: FutureForm, H: HttpClient<Async>>(
                     }
                     status => tracing::error!(status, "unexpected recv status"),
                 },
-                Err(e) => tracing::error!(error = %e, "recv request error"),
+                Err(e) => {
+                    tracing::error!(error = %e, "recv request error");
+                    // The relay may already have dequeued a frame. Another
+                    // poll cannot recover it, so let the dialer reconnect.
+                    if conn.is_managed() {
+                        break;
+                    }
+                }
             }
             consecutive_failures += 1;
             if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
@@ -362,7 +442,7 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
                 )
                 .await
             {
-                Ok(resp) if resp.status < 300 => {}
+                Ok(resp) if resp.status < 300 => continue,
                 Ok(resp) if matches!(resp.status, 404 | 410) => break,
                 Ok(resp) => {
                     tracing::error!(status = resp.status, "send returned error status");
@@ -370,6 +450,11 @@ async fn send_loop<Async: FutureForm, H: HttpClient<Async>>(
                 Err(e) => {
                     tracing::error!(error = %e, "send request error");
                 }
+            }
+            // A failed POST may have reached the server. Let the dialer
+            // reconnect instead of silently losing a frame on this link.
+            if conn.is_managed() {
+                break;
             }
         }
     })
@@ -464,7 +549,7 @@ mod poll_loop_tests {
     use crate::{http_client::HttpResponse, session::SessionId, transport::HttpLongPollTransport};
 
     /// An `HttpClient` whose `POST /lp/recv` always fails, counting calls.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct AlwaysFailHttp {
         calls: Arc<AtomicU32>,
     }
@@ -473,7 +558,28 @@ mod poll_loop_tests {
     #[error("mock http failure")]
     struct MockHttpError;
 
-    impl HttpClient<Sendable> for AlwaysFailHttp {
+    #[tokio::test]
+    async fn managed_driver_stops_when_the_last_handle_is_dropped() {
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport();
+        let last = wire.clone();
+        futures::pin_mut!(driver);
+        drop(wire);
+        assert!(futures::poll!(&mut driver).is_pending());
+        drop(last);
+        assert!(futures::poll!(&mut driver).is_ready());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unstarted_driver_closes_the_wire() {
+        let client = HttpLongPollClient::new("http://example.invalid", AlwaysFailHttp::default());
+        let (wire, driver) = client.open_transport();
+        drop(driver);
+        assert!(Transport::<Local>::send_bytes(&wire, &[1]).await.is_err());
+    }
+
+    #[future_form(Sendable, Local)]
+    impl<Async: FutureForm> HttpClient<Async> for AlwaysFailHttp {
         type Error = MockHttpError;
 
         fn post(
@@ -481,9 +587,9 @@ mod poll_loop_tests {
             _url: &str,
             _headers: &[(&str, &str)],
             _body: Vec<u8>,
-        ) -> <Sendable as FutureForm>::Future<'_, Result<HttpResponse, Self::Error>> {
+        ) -> Async::Future<'_, Result<HttpResponse, Self::Error>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(MockHttpError) })
+            Async::from_future(async { Err(MockHttpError) })
         }
     }
 

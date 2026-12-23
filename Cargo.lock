@@ -5279,6 +5279,7 @@ dependencies = [
  "hyper-util",
  "rand 0.10.5",
  "reqwest 0.13.5",
+ "scopeguard",
  "sedimentree_core",
  "subduction_core",
  "subduction_crypto",

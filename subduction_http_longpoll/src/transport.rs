@@ -48,7 +48,8 @@ struct Outbound {
 #[derive(Debug)]
 pub(crate) struct Driver {
     chan_id: u64,
-    peer_id: PeerId,
+    // Managed dialers authenticate the peer outside this transport.
+    peer_id: Option<PeerId>,
 
     /// Raw bytes from `send_bytes()` / `call()` → picked up by `/lp/recv` handler.
     outbound_tx: async_channel::Sender<Outbound>,
@@ -80,6 +81,10 @@ impl HttpLongPollTransport {
     /// Create a new HTTP long-poll connection for the given peer.
     #[must_use]
     pub fn new(peer_id: PeerId) -> Self {
+        Self::with_peer(Some(peer_id))
+    }
+
+    pub(crate) fn with_peer(peer_id: Option<PeerId>) -> Self {
         let (inbound_writer, inbound_reader) = async_channel::bounded(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = async_channel::bounded(OUTBOUND_CHANNEL_CAPACITY);
         let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
@@ -146,9 +151,15 @@ impl HttpLongPollTransport {
     }
 
     /// Close the connection's channels, discard unsent messages and cancel background tasks.
-    /// This does not send an HTTP disconnect request.
+    /// The driver returned by [`HttpLongPollClient::open_transport`](crate::client::HttpLongPollClient::open_transport)
+    /// also attempts to disconnect the HTTP session.
     pub fn close(&self) {
         self.inner.close();
+        if self.inner.is_managed() {
+            // Explicit disconnect discards replies. A driver closing after a
+            // rejected handshake must leave the rejection readable.
+            while self.inbound_reader.try_recv().is_ok() {}
+        }
     }
 }
 
@@ -178,18 +189,31 @@ impl Driver {
         Ok(item.bytes.into_vec())
     }
 
+    pub(crate) const fn is_managed(&self) -> bool {
+        self.peer_id.is_none()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.inbound_writer.is_closed()
     }
 
-    pub(crate) async fn run_until_closed(&self, task: impl Future<Output = ()>) {
+    pub(crate) async fn while_open<T>(&self, task: impl Future<Output = T>) -> Option<T> {
+        use futures::future::{Either, select};
+
         let closed = core::pin::pin!(self.inbound_writer.closed());
         let task = core::pin::pin!(task);
-        futures::future::select(closed, task).await;
+        match select(closed, task).await {
+            Either::Left(_) => None,
+            Either::Right((result, _)) => Some(result),
+        }
+    }
+
+    pub(crate) async fn run_until_closed(&self, task: impl Future<Output = ()>) {
+        self.while_open(task).await;
         self.close();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.inbound_writer.close();
         if self.outbound_tx.close() {
             // Closing a channel leaves its queued messages allocated until
@@ -210,7 +234,10 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
     type DisconnectionError = DisconnectionError;
 
     fn disconnect(&self) -> Async::Future<'_, Result<(), Self::DisconnectionError>> {
-        tracing::info!(peer_id = %self.inner.peer_id, "HttpLongPoll::disconnect");
+        tracing::info!(
+            peer_id = self.inner.peer_id.as_ref().map(tracing::field::display),
+            "HttpLongPoll::disconnect"
+        );
         let conn = self.clone();
         Async::from_future(async move {
             conn.close();
@@ -221,7 +248,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
     fn send_bytes(&self, bytes: &[u8]) -> Async::Future<'_, Result<(), Self::SendError>> {
         tracing::debug!(
             bytes = bytes.len(),
-            peer = %self.inner.peer_id,
+            peer = self.inner.peer_id.as_ref().map(tracing::field::display),
             "http-lp: sending outbound bytes"
         );
 
@@ -252,7 +279,7 @@ impl<Async: FutureForm> Transport<Async> for HttpLongPollTransport {
         let chan = self.inbound_reader.clone();
         tracing::debug!(
             chan_id = self.inner.chan_id,
-            peer = %self.inner.peer_id,
+            peer = self.inner.peer_id.as_ref().map(tracing::field::display),
             "waiting on recv"
         );
 
@@ -285,7 +312,7 @@ mod tests {
         let peer_id = PeerId::new([1u8; 32]);
         let conn = HttpLongPollTransport::new(peer_id);
 
-        assert_eq!(conn.inner.peer_id, peer_id);
+        assert_eq!(conn.inner.peer_id, Some(peer_id));
     }
 
     #[tokio::test]
