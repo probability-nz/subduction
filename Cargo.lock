@@ -5432,6 +5432,7 @@ dependencies = [
  "js-sys",
  "keyhive_crypto",
  "nonempty",
+ "scopeguard",
  "sedimentree_core",
  "sedimentree_wasm",
  "subduction_core",

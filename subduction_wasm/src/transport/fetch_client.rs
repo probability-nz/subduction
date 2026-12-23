@@ -79,6 +79,47 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
         headers: &[(&str, &str)],
         body: Vec<u8>,
     ) -> futures::future::LocalBoxFuture<'_, Result<HttpResponse, Self::Error>> {
+        Self::request(url, headers, body, web_sys::RequestRedirect::Follow)
+    }
+}
+
+/// The dialer can reconnect on timeout. Never redirect its signed challenge or session ID.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DialerFetch;
+
+impl HttpClient<future_form::Local> for DialerFetch {
+    type Error = FetchHttpError;
+
+    fn post(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> futures::future::LocalBoxFuture<'_, Result<HttpResponse, Self::Error>> {
+        use core::time::Duration;
+        use subduction_core::timeout::Timeout;
+
+        // Allow a full poll plus another poll interval for transfer and network delay.
+        const REQUEST_TIMEOUT: Duration =
+            Duration::from_secs(2 * subduction_http_longpoll::DEFAULT_POLL_TIMEOUT_SECS);
+        let fetch = FetchHttpClient::request(url, headers, body, web_sys::RequestRedirect::Error);
+        async move {
+            super::longpoll::JsTimeout
+                .timeout(REQUEST_TIMEOUT, fetch)
+                .await
+                .map_err(|_| FetchHttpError::FetchRejected("request timed out".into()))?
+        }
+        .boxed_local()
+    }
+}
+
+impl FetchHttpClient {
+    fn request(
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+        redirect: web_sys::RequestRedirect,
+    ) -> futures::future::LocalBoxFuture<'static, Result<HttpResponse, FetchHttpError>> {
         use alloc::string::ToString;
 
         let url = url.to_string();
@@ -90,9 +131,9 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
         async move {
             let controller = web_sys::AbortController::new()
                 .map_err(|e| FetchHttpError::RequestInit(format!("{e:?}")))?;
-            let cancel = AbortFetch(controller);
             let opts = web_sys::RequestInit::new();
-            opts.set_signal(Some(&cancel.0.signal()));
+            opts.set_signal(Some(&controller.signal()));
+            opts.set_redirect(redirect);
             opts.set_method("POST");
             opts.set_mode(web_sys::RequestMode::Cors);
 
@@ -117,7 +158,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
             let promise = fetch_global(&request)
                 .map_err(|e| FetchHttpError::FetchDispatch(format!("{e:?}")))?;
 
-            let resp_value = wasm_bindgen_futures::JsFuture::from(promise)
+            let resp_value = await_fetch(&controller, promise)
                 .await
                 .map_err(|e| FetchHttpError::FetchRejected(format!("{e:?}")))?;
 
@@ -144,7 +185,7 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
                 .array_buffer()
                 .map_err(|e| FetchHttpError::BodyInit(format!("{e:?}")))?;
 
-            let body_value = wasm_bindgen_futures::JsFuture::from(body_promise)
+            let body_value = await_fetch(&controller, body_promise)
                 .await
                 .map_err(|e| FetchHttpError::BodyRead(format!("{e:?}")))?;
 
@@ -161,12 +202,15 @@ impl HttpClient<future_form::Local> for FetchHttpClient {
     }
 }
 
-// Dropping a Rust HTTP future must cancel its browser request too.
-struct AbortFetch(web_sys::AbortController);
-impl Drop for AbortFetch {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+// Only dropping a pending fetch or body read should abort the request.
+async fn await_fetch(
+    controller: &web_sys::AbortController,
+    promise: js_sys::Promise,
+) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    let cancel = scopeguard::guard(controller, web_sys::AbortController::abort);
+    let result = wasm_bindgen_futures::JsFuture::from(promise).await;
+    scopeguard::ScopeGuard::into_inner(cancel);
+    result
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen]

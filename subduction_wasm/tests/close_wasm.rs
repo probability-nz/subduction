@@ -172,7 +172,9 @@ export function longPollServer() {
   return server;
 }
 export function pollCount() { return pollSignals.length; }
-export function pollsAborted() { return pollSignals.every(signal => signal.aborted); }
+export function onlyPendingPollAborted() {
+  return pollSignals.at(-1).aborted && pollSignals.slice(0, -1).every(signal => !signal.aborted);
+}
 export function fetchStarted() { return !!globalThis.lastSignal; }
 export function fetchAborted() { return globalThis.lastSignal.aborted; }
 export async function closeThroughBindings(node, id, store) {
@@ -236,8 +238,8 @@ extern "C" {
     fn long_poll_server() -> JsTransport;
     #[wasm_bindgen(js_name = pollCount)]
     fn poll_count() -> u32;
-    #[wasm_bindgen(js_name = pollsAborted)]
-    fn polls_aborted() -> bool;
+    #[wasm_bindgen(js_name = onlyPendingPollAborted)]
+    fn only_pending_poll_aborted() -> bool;
     #[wasm_bindgen(js_name = fetchStarted)]
     fn fetch_started() -> bool;
     #[wasm_bindgen(js_name = fetchAborted)]
@@ -692,7 +694,7 @@ async fn close_stops_established_longpoll_drivers_and_aborts_pending_fetch() {
         tick().await;
     }
     close(&a).await;
-    assert!(polls_aborted());
+    assert!(only_pending_poll_aborted());
     let count = poll_count();
     tick().await;
     assert_eq!(poll_count(), count);

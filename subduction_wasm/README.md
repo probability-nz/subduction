@@ -88,6 +88,30 @@ authenticates. If the service later presents a different key, the dial closes
 with `handshake rejected: InvalidAudience`; close it and dial again to accept
 the new peer. The `rediscoverOnReconnect` option has been removed.
 
+#### HTTP long polling
+
+Use `openLongPollTransport` to let the node [authenticate](../design/handshake.md)
+and reconnect over HTTP.
+
+```javascript
+import { openLongPollTransport } from "@automerge/subduction";
+
+const relay = new URL("https://relay.example");
+const server = node.dial({
+  connect: () => openLongPollTransport(relay.href),
+}, { audience: { serviceName: relay.host }, retry: {} });
+```
+
+Use a [trusted relay](../design/protocol.md) because the client reads responses
+without a size limit. Pass an absolute HTTP(S) base URL without the `/lp`
+suffix, credentials, query or fragment. Redirects are rejected. The runtime
+must support `WeakRef`.
+
+Each request has a 60-second deadline including the response body.
+`await server.close()` aborts pending requests and allows up to one second
+for the relay to acknowledge disconnect. If using the transport directly,
+call `await transport.disconnect()` in a `finally` block.
+
 ### Local writes
 
 `add(id, { commits, fragments })` accepts raw records or built metadata with blobs and returns after local persistence. An empty batch is a no-op, but any key other than `commits` and `fragments` is rejected, so a record passed without its `{ commits: [record] }` wrapper fails instead of storing nothing.
